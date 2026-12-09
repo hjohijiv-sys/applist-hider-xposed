@@ -3,14 +3,14 @@ package com.personal.applisthider;
 import java.io.BufferedReader;
 import java.io.File;
 import java.io.FileReader;
-import java.util.Collections;
 import java.util.HashSet;
 import java.util.Set;
 
+import de.robv.android.xposed.XposedBridge;
+
 /**
- * Lê a lista de packages ocultos de um arquivo texto simples.
- * Formato: um packageName por linha. Linhas vazias ou iniciadas
- * com '#' são ignoradas.
+ * Reads the hidden package list and records enough diagnostics to distinguish
+ * a missing file, an unreadable file, and a successful (possibly empty) read.
  */
 public final class HiddenListStore {
 
@@ -19,21 +19,52 @@ public final class HiddenListStore {
     private HiddenListStore() {}
 
     public static Set<String> load() {
+        return load("Activity");
+    }
+
+    public static Set<String> load(String caller) {
         Set<String> result = new HashSet<>();
-        File f = new File(LIST_PATH);
-        if (!f.exists()) {
-            return Collections.emptySet();
-        }
-        try (BufferedReader br = new BufferedReader(new FileReader(f))) {
-            String line;
-            while ((line = br.readLine()) != null) {
-                line = line.trim();
-                if (line.isEmpty() || line.startsWith("#")) continue;
-                result.add(line);
+        File file = new File(LIST_PATH);
+
+        try {
+            boolean exists = file.exists();
+            boolean isFile = file.isFile();
+            boolean canRead = file.canRead();
+            long length = file.length();
+
+            log(caller, "list access: path=" + file.getAbsolutePath()
+                    + ", exists=" + exists
+                    + ", isFile=" + isFile
+                    + ", canRead=" + canRead
+                    + ", length=" + length);
+
+            if (!exists || !isFile) {
+                log(caller, "list unavailable; returning empty set");
+                return result;
             }
-        } catch (Exception ignored) {
-            // Falha de leitura: trata como lista vazia (fail-open, não derruba o system_server)
+
+            int lineCount = 0;
+            try (BufferedReader reader = new BufferedReader(new FileReader(file))) {
+                String line;
+                while ((line = reader.readLine()) != null) {
+                    lineCount++;
+                    line = line.trim();
+                    if (line.isEmpty() || line.startsWith("#")) continue;
+                    result.add(line);
+                }
+            }
+
+            log(caller, "list read successfully: lines=" + lineCount
+                    + ", packages=" + result.size());
+        } catch (Throwable error) {
+            log(caller, "list read failed: " + error.getClass().getName()
+                    + ": " + String.valueOf(error.getMessage()));
         }
+
         return result;
+    }
+
+    private static void log(String caller, String message) {
+        XposedBridge.log("[AppListHider] [" + caller + "] " + message);
     }
 }
