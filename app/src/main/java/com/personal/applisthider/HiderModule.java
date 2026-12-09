@@ -3,7 +3,6 @@ package com.personal.applisthider;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
-import java.util.Iterator;
 import java.util.List;
 import java.util.Set;
 
@@ -45,8 +44,9 @@ public class HiderModule implements IXposedHookLoadPackage {
      * On this Android 12 build the actual signature is:
      * shouldFilterApplication(int, SettingBase, PackageSetting, int).
      *
-     * Argument 2 is the target package. Do not scan all arguments: argument 1
-     * belongs to the caller and could otherwise cause false positives.
+     * Argument index 2 (the third parameter) is the target package. Do not scan
+     * all arguments: parameter index 1 belongs to the caller and could cause
+     * false positives.
      */
     private void hookAppsFilter(XC_LoadPackage.LoadPackageParam lpparam,
                                 Set<String> hidden) {
