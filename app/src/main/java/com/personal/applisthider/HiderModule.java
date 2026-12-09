@@ -24,7 +24,7 @@ public class HiderModule implements IXposedHookLoadPackage {
     public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lpparam) {
         if (!"android".equals(lpparam.packageName)) return;
 
-        Set<String> hidden = HiddenListStore.load();
+        Set<String> hidden = HiddenListStore.load("system_server");
         XposedBridge.log(TAG + " loaded; " + hidden.size()
                 + " package(s) in hidden list");
         if (hidden.isEmpty()) return;
