@@ -13,6 +13,9 @@
             android:name="xposedminversion"
             android:value="82" />
         <meta-data
+            android:name="xposedscope"
+            android:value="android" />
+        <meta-data
             android:name="xposeddescription"
             android:value="Oculta apps selecionados do PackageManagerService (uso pessoal, Android 12)" />
 
