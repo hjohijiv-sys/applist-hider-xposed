@@ -1,36 +1,42 @@
 # applist-hider-xposed
 
-Xposed/LSPosed module that applies an additional package-hiding layer inside
-`system_server` on Android 12 (API 31), targeting the Moto G22.
+Xposed/LSPosed module that applies an additional package-query filtering layer
+inside `system_server` on Android 12 (API 31), targeting the Moto G22.
 
-## Hooks
+## Device-confirmed framework targets
 
-- `AppsFilter#shouldFilterApplication`: returns `true` for a selected target
-  `PackageSetting`. On the target Moto G22 build, the method signature was
-  observed as `(int, SettingBase, PackageSetting, int)`; the module reads
-  the target from argument 3 (zero-based index 2), not from the caller setting.
-- `PackageManagerService$ComputerEngine`: this is the actual nested
-  class name found in the target framework. The module also tries the top-level
-  `ComputerEngine` name as a compatibility fallback.
-- Installed-package/application list methods are hooked by method name and their
-  returned `List` or `ParceledListSlice` contents are filtered.
-- Direct `getPackageInfo` and `getApplicationInfo` lookup variants are
-  hooked without assuming whether the flags parameter is `int` or `long`.
+- `AppsFilter#shouldFilterApplication(int, SettingBase, PackageSetting, int)`:
+  the hidden target is the third parameter (`args[2]`), a `PackageSetting`.
+- `PackageManagerService$ComputerEngine`: the actual nested class name
+  found in the target framework. A top-level `ComputerEngine` fallback is retained.
+- `getInstalledPackages`: filtered in `ComputerEngine`.
+- `getInstalledApplications` and
+  `getInstalledApplicationsListInternal`: filtered on the outer
+  `PackageManagerService`, where the inspected framework implements them.
+- `getPackageInfo`, `getPackageInfoInternal`,
+  `getApplicationInfo` and `getApplicationInfoInternal` lookup variants:
+  return `null` for selected package names.
+- `queryIntentActivitiesInternal`: removes activity resolution results
+  whose `activityInfo.packageName` is selected.
+- `getPackagesForUid`: removes selected names from returned package-name arrays.
 
 The hidden list is read at boot from
 `/data/local/tmp/applist-hider/hidden.list` (one package name per line;
 blank lines and lines beginning with `#` are ignored).
 
-## Important limitations
+## Limitations
 
-- This is a selective filtering layer over PackageManager query paths. It does
-  not remove packages from the real PMS registry or `/data/system/packages.xml`.
+- This is selective filtering of PackageManager query paths. It does not remove
+  packages from the actual PMS registry or `/data/system/packages.xml`.
 - It does not guarantee invisibility through every framework, shell, root, or
-  privileged system interface. Additional query paths may need device-specific
-  hooks after testing.
-- A hidden package lookup is made to return `null` at the hooked internal
-  lookup methods; this is not a literal `NameNotFoundException` thrown by this module.
-- There is currently no UID allowlist implementation.
+  privileged system interface. More device-specific paths may remain.
+- Hidden lookups return `null` from the hooked internal methods; this module does
+  not explicitly throw `NameNotFoundException`.
+- No UID allowlist is implemented.
+- The module has been adapted to the signatures and class layout observed in
+  the user's Android 12 framework, but runtime behavior still requires device
+  testing. The `PackageSetting` package-name extraction path should be
+  confirmed against `PackageSetting` / `PackageSettingBase` source on the device.
 
 ## Setup
 
