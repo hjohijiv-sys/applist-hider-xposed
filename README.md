@@ -34,9 +34,9 @@ blank lines and lines beginning with `#` are ignored).
   not explicitly throw `NameNotFoundException`.
 - No UID allowlist is implemented.
 - The module has been adapted to the signatures and class layout observed in
-  the user's Android 12 framework, but runtime behavior still requires device
-  testing. The `PackageSetting` package-name extraction path should be
-  confirmed against `PackageSetting` / `PackageSettingBase` source on the device.
+  the Android 12 framework dump. `PackageSetting` extends `PackageSettingBase`,
+  which declares `public final String name`; the hook reads this inherited field
+  through Xposed reflection. Runtime behavior still requires device testing.
 
 ## Setup
 
