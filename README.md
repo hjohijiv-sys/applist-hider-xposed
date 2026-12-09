@@ -1,31 +1,48 @@
 # applist-hider-xposed
 
-Módulo Xposed/LSPosed para ocultar apps selecionados do `PackageManagerService` no Android 12 (API 31), alvo: Moto G22.
+Xposed/LSPosed module that applies an additional package-hiding layer inside
+`system_server` on Android 12 (API 31), targeting the Moto G22.
 
-## Como funciona
+## Hooks
 
-Hooka `system_server` (processo `android`), não o app chamador. Alvos:
+- `AppsFilter#shouldFilterApplication`: returns `true` for a selected target
+  `PackageSetting`. On the target Moto G22 build, the method signature was
+  observed as `(int, SettingBase, PackageSetting, int)`; the module reads
+  the target from argument 3 (zero-based index 2), not from the caller setting.
+- `PackageManagerService$ComputerEngine`: this is the actual nested
+  class name found in the target framework. The module also tries the top-level
+  `ComputerEngine` name as a compatibility fallback.
+- Installed-package/application list methods are hooked by method name and their
+  returned `List` or `ParceledListSlice` contents are filtered.
+- Direct `getPackageInfo` and `getApplicationInfo` lookup variants are
+  hooked without assuming whether the flags parameter is `int` or `long`.
 
-- `com.android.server.pm.ComputerEngine` — métodos que resolvem/listam packages.
-- `com.android.server.pm.AppsFilter#shouldFilterApplication` — ponto central de package visibility desde o Android 11.
+The hidden list is read at boot from
+`/data/local/tmp/applist-hider/hidden.list` (one package name per line;
+blank lines and lines beginning with `#` are ignored).
 
-Para qualquer chamador cujo UID não esteja na allowlist, packages na blacklist são removidos das listas e `getPackageInfo`/`getApplicationInfo` lançam `NameNotFoundException`.
+## Important limitations
 
-## Importante
+- This is a selective filtering layer over PackageManager query paths. It does
+  not remove packages from the real PMS registry or `/data/system/packages.xml`.
+- It does not guarantee invisibility through every framework, shell, root, or
+  privileged system interface. Additional query paths may need device-specific
+  hooks after testing.
+- A hidden package lookup is made to return `null` at the hooked internal
+  lookup methods; this is not a literal `NameNotFoundException` thrown by this module.
+- There is currently no UID allowlist implementation.
 
-- Específico para API 31 (Android 12). As assinaturas internas do PMS mudam entre versões — não brancheado por SDK, pois é uso pessoal single-device.
-- Requer módulo ativado para o processo `android` no LSPosed Manager (escopo system).
-- Não mexe em `packages.xml`: o app continua instalado, só fica invisível via PackageManager API.
-- Uso pessoal, sem suporte a múltiplos dispositivos/ROMs.
+## Setup
 
-## Configuração
-
-Lista de packages ocultos em `/data/local/tmp/applist-hider/hidden.list` (um package por linha), lida no boot do hook. Edite via `adb shell` com root.
+1. Install the APK.
+2. Enable the module in LSPosed and include the `android` process in its scope.
+3. Create/edit the hidden list as root.
+4. Reboot so the module loads in `system_server`.
 
 ## Build
 
-```
+```sh
 ./gradlew assembleDebug
 ```
 
-APK em `app/build/outputs/apk/debug/`. Instale e ative no LSPosed Manager, escopo: `android` (system_server). Reboot necessário.
+APK: `app/build/outputs/apk/debug/`.
