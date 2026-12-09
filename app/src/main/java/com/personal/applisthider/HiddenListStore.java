@@ -14,7 +14,7 @@ import android.util.Log;
  */
 public final class HiddenListStore {
 
-    public static final String LIST_PATH = "/data/local/tmp/applist-hider/hidden.list";
+    public static final String LIST_PATH = "/data/system/applist-hider/hidden.list";
 
     private HiddenListStore() {}
 
