@@ -6,7 +6,7 @@ import java.io.FileReader;
 import java.util.HashSet;
 import java.util.Set;
 
-import de.robv.android.xposed.XposedBridge;
+import android.util.Log;
 
 /**
  * Reads the hidden package list and records enough diagnostics to distinguish
@@ -57,14 +57,15 @@ public final class HiddenListStore {
             log(caller, "list read successfully: lines=" + lineCount
                     + ", packages=" + result.size());
         } catch (Throwable error) {
-            log(caller, "list read failed: " + error.getClass().getName()
-                    + ": " + String.valueOf(error.getMessage()));
+            Log.e("AppListHider", "[" + caller + "] list read failed: "
+                    + error.getClass().getName() + ": "
+                    + String.valueOf(error.getMessage()), error);
         }
 
         return result;
     }
 
     private static void log(String caller, String message) {
-        XposedBridge.log("[AppListHider] [" + caller + "] " + message);
+        Log.i("AppListHider", "[" + caller + "] " + message);
     }
 }
