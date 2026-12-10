@@ -36,8 +36,12 @@ public class HiderModule implements IXposedHookLoadPackage {
 
     /**
      * Confirmed device signature:
-     * shouldFilterApplication(int, SettingBase, PackageSetting, int).
+     * shouldFilterApplication(int callingUid, SettingBase, PackageSetting, int).
      * Argument index 2 is the target PackageSetting.
+     *
+     * Keep packages visible to the Android system itself. Framework services
+     * such as LauncherAppsService enumerate packages during system_server
+     * startup and may rely on complete PackageManager metadata.
      */
     private void hookAppsFilter(XC_LoadPackage.LoadPackageParam lpparam,
                                 Set<String> hidden) {
@@ -53,6 +57,15 @@ public class HiderModule implements IXposedHookLoadPackage {
                     @Override
                     protected void afterHookedMethod(MethodHookParam param) {
                         try {
+                            // AppsFilter argument 0 is the requesting UID.
+                            // UID 1000 is SYSTEM_UID; never hide packages from it.
+                            if (param.args.length > 0
+                                    && param.args[0] instanceof Integer
+                                    && ((Integer) param.args[0])
+                                    == android.os.Process.SYSTEM_UID) {
+                                return;
+                            }
+
                             if (Boolean.TRUE.equals(param.getResult())) return;
                             String name = extractPackageName(param.args[2]);
                             if (name != null && hidden.contains(name)) {
