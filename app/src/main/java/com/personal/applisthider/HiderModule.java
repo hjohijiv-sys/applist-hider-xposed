@@ -6,6 +6,8 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
 
+import android.os.Binder;
+
 import de.robv.android.xposed.IXposedHookLoadPackage;
 import de.robv.android.xposed.XC_MethodHook;
 import de.robv.android.xposed.XposedBridge;
@@ -32,6 +34,7 @@ public class HiderModule implements IXposedHookLoadPackage {
         hookAppsFilter(lpparam, hidden);
         hookComputerEngine(lpparam, hidden);
         hookPackageManagerService(lpparam, hidden);
+        hookActivityManagerService(lpparam, hidden);
     }
 
     /**
@@ -190,6 +193,57 @@ public class HiderModule implements IXposedHookLoadPackage {
                     + listCount + ", uidPackages=" + uidCount);
         } catch (Throwable t) {
             XposedBridge.log(TAG + " failed to hook PackageManagerService: " + t);
+        }
+    }
+
+    /**
+     * Blocks forceStopPackage(String, int) and killBackgroundProcesses(String, int)
+     * on ActivityManagerService for hidden packages, unless the caller is uid 0
+     * (root). This closes the "no-root force-stop" gap: without this, an
+     * unprivileged caller (e.g. shell/adb, uid 2000) could still kill a hidden
+     * app even though it can't find it through PackageManager.
+     */
+    private void hookActivityManagerService(XC_LoadPackage.LoadPackageParam lpparam,
+                                            Set<String> hidden) {
+        try {
+            Class<?> cls = XposedHelpers.findClass(
+                    "com.android.server.am.ActivityManagerService", lpparam.classLoader);
+            int count = 0;
+            String[] names = {"forceStopPackage", "killBackgroundProcesses"};
+
+            for (Method method : cls.getDeclaredMethods()) {
+                boolean match = false;
+                for (String name : names) {
+                    if (name.equals(method.getName())) { match = true; break; }
+                }
+                if (!match) continue;
+                Class<?>[] types = method.getParameterTypes();
+                if (types.length == 0 || types[0] != String.class) continue;
+
+                XposedBridge.hookMethod(method, new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) {
+                        try {
+                            String packageName = (String) param.args[0];
+                            if (packageName == null || !hidden.contains(packageName)) return;
+                            if (Binder.getCallingUid() == 0) return; // root allowed
+
+                            param.setResult(null);
+                        } catch (Throwable t) {
+                            XposedBridge.log(TAG + " " + method.getName()
+                                    + " block error: " + t);
+                        }
+                    }
+                });
+                count++;
+            }
+            XposedBridge.log(TAG + " ActivityManagerService hooks: stop/kill=" + count);
+            if (count == 0) {
+                XposedBridge.log(TAG
+                        + " WARNING: forceStopPackage/killBackgroundProcesses not found");
+            }
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + " failed to hook ActivityManagerService: " + t);
         }
     }
 
