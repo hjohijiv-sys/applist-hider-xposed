@@ -25,7 +25,7 @@ import de.robv.android.xposed.XposedHelpers;
  * editors write a new file and rename/swap it in, which would leave a
  * file-level observer attached to a now-stale inode.
  *
- * ActivityThread, UserHandle.ALL, Intent.FLAG_RECEIVER_INCLUDE_BACKGROUND and
+ * ActivityThread, UserHandle.of, Intent.FLAG_RECEIVER_INCLUDE_BACKGROUND and
  * Context.sendBroadcastAsUser are hidden APIs (absent from the public
  * android.jar), so they are reached via reflection.
  */
@@ -36,6 +36,8 @@ final class HiddenListWatcher {
 
     /** Intent.FLAG_RECEIVER_INCLUDE_BACKGROUND (@hide). */
     private static final int FLAG_RECEIVER_INCLUDE_BACKGROUND = 0x01000000;
+
+    private static final int USER_SYSTEM = 0;
 
     private static FileObserver observer;
     private static Handler handler;
@@ -99,6 +101,15 @@ final class HiddenListWatcher {
         }
     }
 
+    /**
+     * Mimics the ACTION_PACKAGE_CHANGED that PackageManagerService itself
+     * sends: addressed to one concrete user (not UserHandle.ALL, whose
+     * "sending user" is USER_ALL and made telephony's SmsPackageMonitor call
+     * replacePreferredActivity as user -1, crashing com.android.phone), with
+     * the user handle, the changed-components list and DONT_KILL_APP set.
+     * Extra keys are string literals because the matching Intent constants
+     * are hidden from the public SDK.
+     */
     private static void notifyPackageChanged(String packageName) {
         try {
             Object activityThread = XposedHelpers.callStaticMethod(
@@ -108,11 +119,15 @@ final class HiddenListWatcher {
 
             Intent intent = new Intent(Intent.ACTION_PACKAGE_CHANGED);
             intent.setData(Uri.fromParts("package", packageName, null));
+            intent.putExtra("android.intent.extra.changed_component_name_list",
+                    new String[]{packageName});
+            intent.putExtra("android.intent.extra.DONT_KILL_APP", true);
+            intent.putExtra("android.intent.extra.user_handle", USER_SYSTEM);
             intent.addFlags(FLAG_RECEIVER_INCLUDE_BACKGROUND);
 
-            Object userAll = XposedHelpers.getStaticObjectField(
-                    Class.forName("android.os.UserHandle"), "ALL");
-            XposedHelpers.callMethod(context, "sendBroadcastAsUser", intent, userAll);
+            Object userHandle = XposedHelpers.callStaticMethod(
+                    Class.forName("android.os.UserHandle"), "of", USER_SYSTEM);
+            XposedHelpers.callMethod(context, "sendBroadcastAsUser", intent, userHandle);
 
             XposedBridge.log(TAG + " broadcast ACTION_PACKAGE_CHANGED for " + packageName);
         } catch (Throwable t) {
