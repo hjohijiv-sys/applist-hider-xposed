@@ -1,19 +1,18 @@
 package com.personal.applisthider;
 
-import android.app.ActivityThread;
 import android.content.Context;
 import android.content.Intent;
 import android.net.Uri;
 import android.os.FileObserver;
 import android.os.Handler;
 import android.os.HandlerThread;
-import android.os.UserHandle;
 
 import java.io.File;
 import java.util.HashSet;
 import java.util.Set;
 
 import de.robv.android.xposed.XposedBridge;
+import de.robv.android.xposed.XposedHelpers;
 
 /**
  * Watches the hidden-list directory for changes (inotify via FileObserver)
@@ -25,11 +24,18 @@ import de.robv.android.xposed.XposedBridge;
  * Watches the *directory*, not the file: tools like `sed -i` and most
  * editors write a new file and rename/swap it in, which would leave a
  * file-level observer attached to a now-stale inode.
+ *
+ * ActivityThread, UserHandle.ALL, Intent.FLAG_RECEIVER_INCLUDE_BACKGROUND and
+ * Context.sendBroadcastAsUser are hidden APIs (absent from the public
+ * android.jar), so they are reached via reflection.
  */
 final class HiddenListWatcher {
 
     private static final String TAG = "[AppListHider]";
     private static final long DEBOUNCE_MS = 400;
+
+    /** Intent.FLAG_RECEIVER_INCLUDE_BACKGROUND (@hide). */
+    private static final int FLAG_RECEIVER_INCLUDE_BACKGROUND = 0x01000000;
 
     private static FileObserver observer;
     private static Handler handler;
@@ -95,11 +101,19 @@ final class HiddenListWatcher {
 
     private static void notifyPackageChanged(String packageName) {
         try {
-            Context context = ActivityThread.currentActivityThread().getSystemContext();
+            Object activityThread = XposedHelpers.callStaticMethod(
+                    Class.forName("android.app.ActivityThread"), "currentActivityThread");
+            Context context = (Context) XposedHelpers.callMethod(
+                    activityThread, "getSystemContext");
+
             Intent intent = new Intent(Intent.ACTION_PACKAGE_CHANGED);
             intent.setData(Uri.fromParts("package", packageName, null));
-            intent.addFlags(Intent.FLAG_RECEIVER_INCLUDE_BACKGROUND);
-            context.sendBroadcastAsUser(intent, UserHandle.ALL);
+            intent.addFlags(FLAG_RECEIVER_INCLUDE_BACKGROUND);
+
+            Object userAll = XposedHelpers.getStaticObjectField(
+                    Class.forName("android.os.UserHandle"), "ALL");
+            XposedHelpers.callMethod(context, "sendBroadcastAsUser", intent, userAll);
+
             XposedBridge.log(TAG + " broadcast ACTION_PACKAGE_CHANGED for " + packageName);
         } catch (Throwable t) {
             XposedBridge.log(TAG + " broadcast error for " + packageName + ": " + t);
