@@ -16,10 +16,9 @@ import de.robv.android.xposed.XposedHelpers;
 
 /**
  * Watches the hidden-list directory for changes (inotify via FileObserver)
- * and reloads HiddenListStore.live without needing a reboot. Also sends
- * ACTION_PACKAGE_CHANGED for every package that was added to or removed from
- * the list, so launchers, Settings and the Play Store pick up the change
- * sooner instead of relying on their own next poll/cache invalidation.
+ * and reloads HiddenListStore.live without needing a reboot. It also tells
+ * the system about packages that were just hidden or revealed, so launchers,
+ * Settings and the Play Store update without waiting for their own refresh.
  *
  * Watches the *directory*, not the file: tools like `sed -i` and most
  * editors write a new file and rename/swap it in, which would leave a
@@ -28,6 +27,21 @@ import de.robv.android.xposed.XposedHelpers;
  * ActivityThread, UserHandle.of, Intent.FLAG_RECEIVER_INCLUDE_BACKGROUND and
  * Context.sendBroadcastAsUser are hidden APIs (absent from the public
  * android.jar), so they are reached via reflection.
+ *
+ * Why two different broadcasts:
+ *  - Revealed package: ACTION_PACKAGE_CHANGED. LauncherAppsService forwards it
+ *    to launchers as onPackageChanged, and since the package is visible again
+ *    the launcher re-adds its icon.
+ *  - Hidden package: ACTION_PACKAGE_CHANGED is useless for launchers, because
+ *    LauncherAppsService drops onPackageChanged when
+ *    filterAppAccess(package, launcherUid) is true, which is exactly what the
+ *    AppsFilter hook makes true. (Symptom: the icon stayed, and tapping it
+ *    said "The app isn't installed".) Removals take another path:
+ *    ACTION_PACKAGE_REMOVED_INTERNAL, a system-only protected broadcast that
+ *    LauncherAppsService turns into onPackageRemoved with no visibility check
+ *    when EXTRA_VISIBILITY_ALLOW_LIST is absent. Unlike ACTION_PACKAGE_REMOVED
+ *    it does not trigger ActivityManager's uninstall cleanup (kill, URI grants
+ *    and so on) nor other receivers' uninstall handling.
  */
 final class HiddenListWatcher {
 
@@ -36,6 +50,9 @@ final class HiddenListWatcher {
 
     /** Intent.FLAG_RECEIVER_INCLUDE_BACKGROUND (@hide). */
     private static final int FLAG_RECEIVER_INCLUDE_BACKGROUND = 0x01000000;
+
+    private static final String ACTION_PACKAGE_REMOVED_INTERNAL =
+            "android.intent.action.PACKAGE_REMOVED_INTERNAL";
 
     private static final int USER_SYSTEM = 0;
 
@@ -88,17 +105,48 @@ final class HiddenListWatcher {
             HiddenListStore.reload("watcher");
             Set<String> after = HiddenListStore.live;
 
-            Set<String> changed = new HashSet<>();
-            for (String pkg : before) if (!after.contains(pkg)) changed.add(pkg);
-            for (String pkg : after) if (!before.contains(pkg)) changed.add(pkg);
+            Set<String> newlyHidden = new HashSet<>(after);
+            newlyHidden.removeAll(before);
+            Set<String> newlyVisible = new HashSet<>(before);
+            newlyVisible.removeAll(after);
 
             XposedBridge.log(TAG + " list reloaded; " + after.size()
-                    + " package(s), " + changed.size() + " changed");
+                    + " package(s), " + newlyHidden.size() + " hidden, "
+                    + newlyVisible.size() + " revealed");
 
-            for (String pkg : changed) notifyPackageChanged(pkg);
+            for (String pkg : newlyHidden) {
+                notifyLaunchersPackageGone(pkg);
+                notifyPackageChanged(pkg);
+            }
+            for (String pkg : newlyVisible) {
+                notifyPackageChanged(pkg);
+            }
         } catch (Throwable t) {
             XposedBridge.log(TAG + " watcher reload error: " + t);
         }
+    }
+
+    private static Context systemContext() throws Throwable {
+        Object activityThread = XposedHelpers.callStaticMethod(
+                Class.forName("android.app.ActivityThread"), "currentActivityThread");
+        return (Context) XposedHelpers.callMethod(activityThread, "getSystemContext");
+    }
+
+    /** Best effort: receivers such as JobScheduler skip the intent when uid is -1. */
+    private static void putPackageUid(Context context, Intent intent, String packageName) {
+        try {
+            Object uid = XposedHelpers.callMethod(
+                    context.getPackageManager(), "getPackageUid", packageName, 0);
+            if (uid instanceof Integer) {
+                intent.putExtra("android.intent.extra.UID", (Integer) uid);
+            }
+        } catch (Throwable ignored) { }
+    }
+
+    private static void sendToSystemUser(Context context, Intent intent) throws Throwable {
+        Object userHandle = XposedHelpers.callStaticMethod(
+                Class.forName("android.os.UserHandle"), "of", USER_SYSTEM);
+        XposedHelpers.callMethod(context, "sendBroadcastAsUser", intent, userHandle);
     }
 
     /**
@@ -118,10 +166,7 @@ final class HiddenListWatcher {
      */
     private static void notifyPackageChanged(String packageName) {
         try {
-            Object activityThread = XposedHelpers.callStaticMethod(
-                    Class.forName("android.app.ActivityThread"), "currentActivityThread");
-            Context context = (Context) XposedHelpers.callMethod(
-                    activityThread, "getSystemContext");
+            Context context = systemContext();
 
             Intent intent = new Intent(Intent.ACTION_PACKAGE_CHANGED);
             intent.setData(Uri.fromParts("package", packageName, null));
@@ -130,25 +175,41 @@ final class HiddenListWatcher {
             intent.putExtra("android.intent.extra.DONT_KILL_APP", true);
             intent.putExtra("android.intent.extra.user_handle", USER_SYSTEM);
             intent.addFlags(FLAG_RECEIVER_INCLUDE_BACKGROUND);
+            putPackageUid(context, intent, packageName);
 
-            // Best effort: receivers such as JobScheduler log and skip when
-            // the uid is missing (-1). Looked up as system uid, which the
-            // AppsFilter hook never hides packages from.
-            try {
-                Object uid = XposedHelpers.callMethod(
-                        context.getPackageManager(), "getPackageUid", packageName, 0);
-                if (uid instanceof Integer) {
-                    intent.putExtra("android.intent.extra.UID", (Integer) uid);
-                }
-            } catch (Throwable ignored) { }
-
-            Object userHandle = XposedHelpers.callStaticMethod(
-                    Class.forName("android.os.UserHandle"), "of", USER_SYSTEM);
-            XposedHelpers.callMethod(context, "sendBroadcastAsUser", intent, userHandle);
-
+            sendToSystemUser(context, intent);
             XposedBridge.log(TAG + " broadcast ACTION_PACKAGE_CHANGED for " + packageName);
         } catch (Throwable t) {
             XposedBridge.log(TAG + " broadcast error for " + packageName + ": " + t);
+        }
+    }
+
+    /**
+     * Makes LauncherAppsService call onPackageRemoved on every registered
+     * launcher, so the app drops out of the launcher right away. No
+     * EXTRA_VISIBILITY_ALLOW_LIST is set, which LauncherAppsService treats as
+     * "every listener may be told". REPLACING is explicitly false (when true,
+     * the service skips onPackageRemoved and treats it as an update).
+     *
+     * Side effect worth knowing: launchers handle onPackageRemoved like an
+     * uninstall, so a home-screen shortcut to this app is deleted and does not
+     * come back when the package is revealed again (the app-drawer icon does).
+     */
+    private static void notifyLaunchersPackageGone(String packageName) {
+        try {
+            Context context = systemContext();
+
+            Intent intent = new Intent(ACTION_PACKAGE_REMOVED_INTERNAL);
+            intent.setData(Uri.fromParts("package", packageName, null));
+            intent.putExtra("android.intent.extra.user_handle", USER_SYSTEM);
+            intent.putExtra("android.intent.extra.REPLACING", false);
+            intent.addFlags(FLAG_RECEIVER_INCLUDE_BACKGROUND);
+            putPackageUid(context, intent, packageName);
+
+            sendToSystemUser(context, intent);
+            XposedBridge.log(TAG + " broadcast PACKAGE_REMOVED_INTERNAL for " + packageName);
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + " launcher notify error for " + packageName + ": " + t);
         }
     }
 }
