@@ -4,6 +4,7 @@ import java.io.BufferedReader;
 import java.io.File;
 import java.io.FileReader;
 import java.io.InputStreamReader;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.Set;
 
@@ -17,15 +18,27 @@ import android.util.Log;
  * system_server roda como system/root e lê direto sem problema. Mas a
  * MainActivity roda como um app comum, sem permissão pra acessar esse caminho
  * — nesse caso cai no fallback via `su` (o device é rooted).
+ *
+ * `live` é a cópia atual em memória, trocada inteira (nunca mutada) por
+ * reload(). Os hooks em system_server consultam `live` a cada chamada (via
+ * HiderModule.LiveHiddenSet), então uma troca aqui se reflete sem reboot.
+ * HiddenListWatcher chama reload() quando o arquivo muda.
  */
 public final class HiddenListStore {
 
     public static final String LIST_PATH = "/data/system/applist-hider/hidden.list";
 
+    public static volatile Set<String> live = Collections.emptySet();
+
     private HiddenListStore() {}
 
     public static Set<String> load() {
         return load("Activity");
+    }
+
+    /** Re-reads the file and replaces `live` with the new contents. */
+    public static void reload(String caller) {
+        live = load(caller);
     }
 
     public static Set<String> load(String caller) {
