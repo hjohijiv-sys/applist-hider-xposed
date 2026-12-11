@@ -2,7 +2,9 @@ package com.personal.applisthider;
 
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Method;
+import java.util.AbstractSet;
 import java.util.ArrayList;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Set;
 
@@ -22,19 +24,37 @@ public class HiderModule implements IXposedHookLoadPackage {
 
     private static final String TAG = "[AppListHider]";
 
+    /**
+     * Set view that always reads HiddenListStore.live at call time, instead
+     * of a snapshot captured when hooks were installed. This is what lets
+     * hidden.list be edited (via HiddenListWatcher) without rebooting.
+     */
+    private static final class LiveHiddenSet extends AbstractSet<String> {
+        @Override public boolean contains(Object o) { return HiddenListStore.live.contains(o); }
+        @Override public int size() { return HiddenListStore.live.size(); }
+        @Override public Iterator<String> iterator() { return HiddenListStore.live.iterator(); }
+    }
+
     @Override
     public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lpparam) {
         if (!"android".equals(lpparam.packageName)) return;
 
-        Set<String> hidden = HiddenListStore.load("system_server");
-        XposedBridge.log(TAG + " loaded; " + hidden.size()
+        HiddenListStore.reload("system_server");
+        XposedBridge.log(TAG + " loaded; " + HiddenListStore.live.size()
                 + " package(s) in hidden list");
-        if (hidden.isEmpty()) return;
+
+        // Hooks are installed unconditionally (even starting from an empty
+        // list): they consult the live set on every call, so a package
+        // added to hidden.list later is picked up without reinstalling
+        // hooks or rebooting.
+        Set<String> hidden = new LiveHiddenSet();
 
         hookAppsFilter(lpparam, hidden);
         hookComputerEngine(lpparam, hidden);
         hookPackageManagerService(lpparam, hidden);
         hookActivityManagerService(lpparam, hidden);
+
+        HiddenListWatcher.start();
     }
 
     /**
