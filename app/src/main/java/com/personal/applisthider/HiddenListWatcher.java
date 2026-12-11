@@ -103,12 +103,18 @@ final class HiddenListWatcher {
 
     /**
      * Mimics the ACTION_PACKAGE_CHANGED that PackageManagerService itself
-     * sends: addressed to one concrete user (not UserHandle.ALL, whose
-     * "sending user" is USER_ALL and made telephony's SmsPackageMonitor call
-     * replacePreferredActivity as user -1, crashing com.android.phone), with
-     * the user handle, the changed-components list and DONT_KILL_APP set.
-     * Extra keys are string literals because the matching Intent constants
-     * are hidden from the public SDK.
+     * sends. Receivers in system_server and other system processes assume
+     * every extra PMS sets is present, and some do not null-check them:
+     *  - EXTRA_CHANGED_COMPONENT_NAME_LIST missing: NPE in
+     *    TransportManager.onPackageChanged (backup service) killed
+     *    system_server (soft reboot).
+     *  - user handle missing / UserHandle.ALL: com.android.phone's
+     *    SmsPackageMonitor called replacePreferredActivity as user -1 and
+     *    crashed.
+     * So the intent goes to one concrete user (0) with the changed-components
+     * list, DONT_KILL_APP, the user handle and the package uid. Extra keys are
+     * string literals because the matching Intent constants are hidden from
+     * the public SDK.
      */
     private static void notifyPackageChanged(String packageName) {
         try {
@@ -124,6 +130,17 @@ final class HiddenListWatcher {
             intent.putExtra("android.intent.extra.DONT_KILL_APP", true);
             intent.putExtra("android.intent.extra.user_handle", USER_SYSTEM);
             intent.addFlags(FLAG_RECEIVER_INCLUDE_BACKGROUND);
+
+            // Best effort: receivers such as JobScheduler log and skip when
+            // the uid is missing (-1). Looked up as system uid, which the
+            // AppsFilter hook never hides packages from.
+            try {
+                Object uid = XposedHelpers.callMethod(
+                        context.getPackageManager(), "getPackageUid", packageName, 0);
+                if (uid instanceof Integer) {
+                    intent.putExtra("android.intent.extra.UID", (Integer) uid);
+                }
+            } catch (Throwable ignored) { }
 
             Object userHandle = XposedHelpers.callStaticMethod(
                     Class.forName("android.os.UserHandle"), "of", USER_SYSTEM);
