@@ -1,5 +1,7 @@
 package com.personal.applisthider;
 
+import java.io.BufferedReader;
+import java.io.FileReader;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Method;
 import java.util.AbstractSet;
@@ -23,6 +25,13 @@ import de.robv.android.xposed.callbacks.XC_LoadPackage;
 public class HiderModule implements IXposedHookLoadPackage {
 
     private static final String TAG = "[AppListHider]";
+
+    /** Android's per-user uid range (UserHandle.PER_USER_RANGE, @hide). */
+    private static final int PER_USER_RANGE = 100000;
+    private static final int SYSTEM_APP_ID = 1000;
+    private static final String SETTINGS_PACKAGE = "com.android.settings";
+
+    private static volatile Object packageManagerInternal;
 
     /**
      * Set view that always reads HiddenListStore.live at call time, instead
@@ -57,14 +66,84 @@ public class HiderModule implements IXposedHookLoadPackage {
         HiddenListWatcher.start();
     }
 
+    // ---------------------------------------------------------------------
+    // Caller exemptions: a hidden package must still be visible to itself
+    // (self package-manager lookups, e.g. Settings.Secure reading its own
+    // ContentProvider permission, crashed with "Failed to lookup info for
+    // package" before this) and to most of uid 1000/system (e.g.
+    // NotificationManagerService checking the caller, which also crashed) —
+    // except the Settings app process itself, which must keep seeing the
+    // package as absent (criterion 2: no non-root permission changes).
+    // ---------------------------------------------------------------------
+
+    private static Object getPackageManagerInternal() {
+        if (packageManagerInternal != null) return packageManagerInternal;
+        try {
+            Class<?> localServices = Class.forName("com.android.server.LocalServices");
+            Class<?> pmiClass = Class.forName("com.android.server.pm.PackageManagerInternal");
+            packageManagerInternal = XposedHelpers.callStaticMethod(
+                    localServices, "getService", pmiClass);
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + " getPackageManagerInternal error: " + t);
+        }
+        return packageManagerInternal;
+    }
+
+    private static Integer getPackageUidViaPmi(String packageName) {
+        Object pmi = getPackageManagerInternal();
+        if (pmi == null) return null;
+
+        // Signature varies across trees/revisions; try the common ones.
+        Object[][] attempts = {
+                {packageName, 0L, 0},
+                {packageName, 0, 0},
+        };
+        for (Object[] args : attempts) {
+            try {
+                Object result = XposedHelpers.callMethod(pmi, "getPackageUid", args);
+                if (result instanceof Integer && (Integer) result >= 0) return (Integer) result;
+            } catch (Throwable ignored) { }
+        }
+        return null;
+    }
+
+    private static boolean isSettingsProcess(int pid) {
+        try (BufferedReader reader = new BufferedReader(
+                new FileReader("/proc/" + pid + "/cmdline"))) {
+            char[] buf = new char[256];
+            int n = reader.read(buf);
+            if (n <= 0) return false;
+            String cmdline = new String(buf, 0, n).split("\u0000")[0];
+            return SETTINGS_PACKAGE.equals(cmdline);
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    /**
+     * Whether `callingUid` should keep seeing `targetPackage` even though it
+     * is in the hidden list: the package looking itself up, or uid 1000
+     * (system) from any process other than Settings.
+     */
+    private static boolean isCallerExempt(String targetPackage, int callingUid) {
+        try {
+            int callingAppId = callingUid % PER_USER_RANGE;
+
+            if (callingAppId == SYSTEM_APP_ID) {
+                return !isSettingsProcess(Binder.getCallingPid());
+            }
+
+            Integer targetUid = getPackageUidViaPmi(targetPackage);
+            return targetUid != null && (targetUid % PER_USER_RANGE) == callingAppId;
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
     /**
      * Confirmed device signature:
      * shouldFilterApplication(int callingUid, SettingBase, PackageSetting, int).
      * Argument index 2 is the target PackageSetting.
-     *
-     * Keep packages visible to the Android system itself. Framework services
-     * such as LauncherAppsService enumerate packages during system_server
-     * startup and may rely on complete PackageManager metadata.
      */
     private void hookAppsFilter(XC_LoadPackage.LoadPackageParam lpparam,
                                 Set<String> hidden) {
@@ -80,20 +159,17 @@ public class HiderModule implements IXposedHookLoadPackage {
                     @Override
                     protected void afterHookedMethod(MethodHookParam param) {
                         try {
-                            // AppsFilter argument 0 is the requesting UID.
-                            // UID 1000 is SYSTEM_UID; never hide packages from it.
-                            if (param.args.length > 0
-                                    && param.args[0] instanceof Integer
-                                    && ((Integer) param.args[0])
-                                    == android.os.Process.SYSTEM_UID) {
+                            if (Boolean.TRUE.equals(param.getResult())) return;
+                            if (!(param.args.length > 0 && param.args[0] instanceof Integer)) {
                                 return;
                             }
+                            int callingUid = (Integer) param.args[0];
 
-                            if (Boolean.TRUE.equals(param.getResult())) return;
                             String name = extractPackageName(param.args[2]);
-                            if (name != null && hidden.contains(name)) {
-                                param.setResult(true);
-                            }
+                            if (name == null || !hidden.contains(name)) return;
+                            if (isCallerExempt(name, callingUid)) return;
+
+                            param.setResult(true);
                         } catch (Throwable t) {
                             XposedBridge.log(TAG + " AppsFilter error: " + t);
                         }
@@ -219,9 +295,7 @@ public class HiderModule implements IXposedHookLoadPackage {
     /**
      * Blocks forceStopPackage(String, int) and killBackgroundProcesses(String, int)
      * on ActivityManagerService for hidden packages, unless the caller is uid 0
-     * (root). This closes the "no-root force-stop" gap: without this, an
-     * unprivileged caller (e.g. shell/adb, uid 2000) could still kill a hidden
-     * app even though it can't find it through PackageManager.
+     * (root) or exempt (the app stopping/killing itself).
      */
     private void hookActivityManagerService(XC_LoadPackage.LoadPackageParam lpparam,
                                             Set<String> hidden) {
@@ -246,7 +320,10 @@ public class HiderModule implements IXposedHookLoadPackage {
                         try {
                             String packageName = (String) param.args[0];
                             if (packageName == null || !hidden.contains(packageName)) return;
-                            if (Binder.getCallingUid() == 0) return; // root allowed
+
+                            int callingUid = Binder.getCallingUid();
+                            if (callingUid == 0) return; // root allowed
+                            if (isCallerExempt(packageName, callingUid)) return;
 
                             param.setResult(null);
                         } catch (Throwable t) {
@@ -313,10 +390,12 @@ public class HiderModule implements IXposedHookLoadPackage {
     }
 
     private List<Object> filteredCopy(List<?> source, Set<String> hidden) {
+        int callingUid = Binder.getCallingUid();
         List<Object> output = new ArrayList<>(source.size());
         for (Object item : source) {
             String packageName = getInfoPackageName(item);
-            if (packageName == null || !hidden.contains(packageName)) output.add(item);
+            boolean isHidden = packageName != null && hidden.contains(packageName);
+            if (!isHidden || isCallerExempt(packageName, callingUid)) output.add(item);
         }
         return output;
     }
@@ -363,9 +442,12 @@ public class HiderModule implements IXposedHookLoadPackage {
                 protected void beforeHookedMethod(MethodHookParam param) {
                     try {
                         String packageName = (String) param.args[0];
-                        if (packageName != null && hidden.contains(packageName)) {
-                            param.setResult(null);
-                        }
+                        if (packageName == null || !hidden.contains(packageName)) return;
+
+                        int callingUid = Binder.getCallingUid();
+                        if (isCallerExempt(packageName, callingUid)) return;
+
+                        param.setResult(null);
                     } catch (Throwable t) {
                         XposedBridge.log(TAG + " " + method.getName()
                                 + " lookup hook error: " + t);
@@ -425,9 +507,11 @@ public class HiderModule implements IXposedHookLoadPackage {
     private String[] filterPackageNames(Object result, Set<String> hidden) {
         if (!(result instanceof String[])) return (String[]) result;
         String[] source = (String[]) result;
+        int callingUid = Binder.getCallingUid();
         List<String> output = new ArrayList<>(source.length);
         for (String name : source) {
-            if (name == null || !hidden.contains(name)) output.add(name);
+            boolean isHidden = name != null && hidden.contains(name);
+            if (!isHidden || isCallerExempt(name, callingUid)) output.add(name);
         }
         return output.toArray(new String[0]);
     }
