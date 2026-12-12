@@ -74,6 +74,12 @@ public class HiderModule implements IXposedHookLoadPackage {
     // NotificationManagerService checking the caller, which also crashed) —
     // except the Settings app process itself, which must keep seeing the
     // package as absent (criterion 2: no non-root permission changes).
+    //
+    // TEMP: every decision is logged (isCallerExempt + every actual block)
+    // while we track down a remaining case: net.quetta.browser's own process
+    // still got "Unable to get package info ... is package not installed?"
+    // during app bind (LoadedApk.makeApplication), meaning some lookup in
+    // that path isn't being exempted. Trim this logging once that's found.
     // ---------------------------------------------------------------------
 
     private static Object getPackageManagerInternal() {
@@ -91,20 +97,40 @@ public class HiderModule implements IXposedHookLoadPackage {
 
     private static Integer getPackageUidViaPmi(String packageName) {
         Object pmi = getPackageManagerInternal();
-        if (pmi == null) return null;
+        if (pmi == null) {
+            XposedBridge.log(TAG + " getPackageUidViaPmi(" + packageName
+                    + "): PackageManagerInternal unavailable");
+            return null;
+        }
 
         // Signature varies across trees/revisions; try the common ones.
         Object[][] attempts = {
                 {packageName, 0L, 0},
                 {packageName, 0, 0},
         };
+        Throwable lastError = null;
         for (Object[] args : attempts) {
             try {
                 Object result = XposedHelpers.callMethod(pmi, "getPackageUid", args);
                 if (result instanceof Integer && (Integer) result >= 0) return (Integer) result;
-            } catch (Throwable ignored) { }
+                XposedBridge.log(TAG + " getPackageUidViaPmi(" + packageName
+                        + ") attempt " + argsToString(args) + " returned " + result);
+            } catch (Throwable t) {
+                lastError = t;
+            }
         }
+        XposedBridge.log(TAG + " getPackageUidViaPmi(" + packageName
+                + "): all signature attempts failed, last error=" + lastError);
         return null;
+    }
+
+    private static String argsToString(Object[] args) {
+        StringBuilder sb = new StringBuilder("(");
+        for (int i = 0; i < args.length; i++) {
+            if (i > 0) sb.append(", ");
+            sb.append(args[i]);
+        }
+        return sb.append(")").toString();
     }
 
     private static boolean isSettingsProcess(int pid) {
@@ -127,15 +153,27 @@ public class HiderModule implements IXposedHookLoadPackage {
      */
     private static boolean isCallerExempt(String targetPackage, int callingUid) {
         try {
+            int callingPid = Binder.getCallingPid();
             int callingAppId = callingUid % PER_USER_RANGE;
 
             if (callingAppId == SYSTEM_APP_ID) {
-                return !isSettingsProcess(Binder.getCallingPid());
+                boolean settings = isSettingsProcess(callingPid);
+                XposedBridge.log(TAG + " isCallerExempt(" + targetPackage
+                        + "): callingUid=" + callingUid + " pid=" + callingPid
+                        + " -> system uid, isSettingsProcess=" + settings);
+                return !settings;
             }
 
             Integer targetUid = getPackageUidViaPmi(targetPackage);
-            return targetUid != null && (targetUid % PER_USER_RANGE) == callingAppId;
+            boolean exempt = targetUid != null && (targetUid % PER_USER_RANGE) == callingAppId;
+            XposedBridge.log(TAG + " isCallerExempt(" + targetPackage
+                    + "): callingUid=" + callingUid + " pid=" + callingPid
+                    + " callingAppId=" + callingAppId + " targetUid=" + targetUid
+                    + " -> exempt=" + exempt);
+            return exempt;
         } catch (Throwable t) {
+            XposedBridge.log(TAG + " isCallerExempt(" + targetPackage
+                    + ") threw, defaulting to NOT exempt: " + t);
             return false;
         }
     }
@@ -169,6 +207,8 @@ public class HiderModule implements IXposedHookLoadPackage {
                             if (name == null || !hidden.contains(name)) return;
                             if (isCallerExempt(name, callingUid)) return;
 
+                            XposedBridge.log(TAG + " AppsFilter BLOCKING " + name
+                                    + " from callingUid=" + callingUid);
                             param.setResult(true);
                         } catch (Throwable t) {
                             XposedBridge.log(TAG + " AppsFilter error: " + t);
@@ -325,6 +365,8 @@ public class HiderModule implements IXposedHookLoadPackage {
                             if (callingUid == 0) return; // root allowed
                             if (isCallerExempt(packageName, callingUid)) return;
 
+                            XposedBridge.log(TAG + " " + method.getName() + " BLOCKING "
+                                    + packageName + " from callingUid=" + callingUid);
                             param.setResult(null);
                         } catch (Throwable t) {
                             XposedBridge.log(TAG + " " + method.getName()
@@ -395,7 +437,12 @@ public class HiderModule implements IXposedHookLoadPackage {
         for (Object item : source) {
             String packageName = getInfoPackageName(item);
             boolean isHidden = packageName != null && hidden.contains(packageName);
-            if (!isHidden || isCallerExempt(packageName, callingUid)) output.add(item);
+            if (!isHidden || isCallerExempt(packageName, callingUid)) {
+                output.add(item);
+            } else {
+                XposedBridge.log(TAG + " filteredCopy BLOCKING " + packageName
+                        + " from callingUid=" + callingUid);
+            }
         }
         return output;
     }
@@ -447,6 +494,9 @@ public class HiderModule implements IXposedHookLoadPackage {
                         int callingUid = Binder.getCallingUid();
                         if (isCallerExempt(packageName, callingUid)) return;
 
+                        XposedBridge.log(TAG + " " + method.getName() + " BLOCKING "
+                                + packageName + " from callingUid=" + callingUid
+                                + " pid=" + Binder.getCallingPid());
                         param.setResult(null);
                     } catch (Throwable t) {
                         XposedBridge.log(TAG + " " + method.getName()
@@ -511,7 +561,12 @@ public class HiderModule implements IXposedHookLoadPackage {
         List<String> output = new ArrayList<>(source.length);
         for (String name : source) {
             boolean isHidden = name != null && hidden.contains(name);
-            if (!isHidden || isCallerExempt(name, callingUid)) output.add(name);
+            if (!isHidden || isCallerExempt(name, callingUid)) {
+                output.add(name);
+            } else {
+                XposedBridge.log(TAG + " getPackagesForUid BLOCKING " + name
+                        + " from callingUid=" + callingUid);
+            }
         }
         return output.toArray(new String[0]);
     }
