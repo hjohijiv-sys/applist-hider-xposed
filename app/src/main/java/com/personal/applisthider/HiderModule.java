@@ -34,6 +34,15 @@ public class HiderModule implements IXposedHookLoadPackage {
     private static volatile Object packageManagerInternal;
 
     /**
+     * The classloader system_server used to load AppsFilter/ComputerEngine.
+     * LocalServices.getService(Class) keys its map by Class IDENTITY, so
+     * PackageManagerInternal must be resolved through this same classloader
+     * or the lookup silently returns null (no exception) even though the
+     * class name matches. Cached in handleLoadPackage.
+     */
+    private static volatile ClassLoader frameworkClassLoader;
+
+    /**
      * Set view that always reads HiddenListStore.live at call time, instead
      * of a snapshot captured when hooks were installed. This is what lets
      * hidden.list be edited (via HiddenListWatcher) without rebooting.
@@ -47,6 +56,8 @@ public class HiderModule implements IXposedHookLoadPackage {
     @Override
     public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lpparam) {
         if (!"android".equals(lpparam.packageName)) return;
+
+        frameworkClassLoader = lpparam.classLoader;
 
         HiddenListStore.reload("system_server");
         XposedBridge.log(TAG + " loaded; " + HiddenListStore.live.size()
@@ -76,19 +87,23 @@ public class HiderModule implements IXposedHookLoadPackage {
     // package as absent (criterion 2: no non-root permission changes).
     //
     // TEMP: every decision is logged (isCallerExempt + every actual block)
-    // while we track down a remaining case: net.quetta.browser's own process
-    // still got "Unable to get package info ... is package not installed?"
-    // during app bind (LoadedApk.makeApplication), meaning some lookup in
-    // that path isn't being exempted. Trim this logging once that's found.
+    // while we confirm the LocalServices classloader fix below. Trim this
+    // logging once confirmed working.
     // ---------------------------------------------------------------------
 
     private static Object getPackageManagerInternal() {
         if (packageManagerInternal != null) return packageManagerInternal;
         try {
-            Class<?> localServices = Class.forName("com.android.server.LocalServices");
-            Class<?> pmiClass = Class.forName("com.android.server.pm.PackageManagerInternal");
+            Class<?> localServices = XposedHelpers.findClass(
+                    "com.android.server.LocalServices", frameworkClassLoader);
+            Class<?> pmiClass = XposedHelpers.findClass(
+                    "com.android.server.pm.PackageManagerInternal", frameworkClassLoader);
             packageManagerInternal = XposedHelpers.callStaticMethod(
                     localServices, "getService", pmiClass);
+            if (packageManagerInternal == null) {
+                XposedBridge.log(TAG + " getPackageManagerInternal: getService returned null"
+                        + " (classloader=" + frameworkClassLoader + ")");
+            }
         } catch (Throwable t) {
             XposedBridge.log(TAG + " getPackageManagerInternal error: " + t);
         }
