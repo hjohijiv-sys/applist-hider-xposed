@@ -31,17 +31,6 @@ public class HiderModule implements IXposedHookLoadPackage {
     private static final int SYSTEM_APP_ID = 1000;
     private static final String SETTINGS_PACKAGE = "com.android.settings";
 
-    private static volatile Object packageManagerInternal;
-
-    /**
-     * The classloader system_server used to load AppsFilter/ComputerEngine.
-     * LocalServices.getService(Class) keys its map by Class IDENTITY, so
-     * PackageManagerInternal must be resolved through this same classloader
-     * or the lookup silently returns null (no exception) even though the
-     * class name matches. Cached in handleLoadPackage.
-     */
-    private static volatile ClassLoader frameworkClassLoader;
-
     /**
      * Set view that always reads HiddenListStore.live at call time, instead
      * of a snapshot captured when hooks were installed. This is what lets
@@ -56,8 +45,6 @@ public class HiderModule implements IXposedHookLoadPackage {
     @Override
     public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lpparam) {
         if (!"android".equals(lpparam.packageName)) return;
-
-        frameworkClassLoader = lpparam.classLoader;
 
         HiddenListStore.reload("system_server");
         XposedBridge.log(TAG + " loaded; " + HiddenListStore.live.size()
@@ -86,67 +73,15 @@ public class HiderModule implements IXposedHookLoadPackage {
     // except the Settings app process itself, which must keep seeing the
     // package as absent (criterion 2: no non-root permission changes).
     //
-    // TEMP: every decision is logged (isCallerExempt + every actual block)
-    // while we confirm the LocalServices classloader fix below. Trim this
-    // logging once confirmed working.
+    // An earlier version resolved the target's uid via PackageManagerInternal
+    // (LocalServices.getService), which failed outright on this Android 12
+    // build: com.android.server.pm.PackageManagerInternal doesn't exist under
+    // that name here (ClassNotFoundException), so self-exemption never
+    // applied and the app crashed looking itself up. Fixed by reading the uid
+    // directly off whatever object the hook already has — PackageSetting,
+    // ApplicationInfo, PackageInfo or ResolveInfo all carry it — instead of
+    // asking a system service for it.
     // ---------------------------------------------------------------------
-
-    private static Object getPackageManagerInternal() {
-        if (packageManagerInternal != null) return packageManagerInternal;
-        try {
-            Class<?> localServices = XposedHelpers.findClass(
-                    "com.android.server.LocalServices", frameworkClassLoader);
-            Class<?> pmiClass = XposedHelpers.findClass(
-                    "com.android.server.pm.PackageManagerInternal", frameworkClassLoader);
-            packageManagerInternal = XposedHelpers.callStaticMethod(
-                    localServices, "getService", pmiClass);
-            if (packageManagerInternal == null) {
-                XposedBridge.log(TAG + " getPackageManagerInternal: getService returned null"
-                        + " (classloader=" + frameworkClassLoader + ")");
-            }
-        } catch (Throwable t) {
-            XposedBridge.log(TAG + " getPackageManagerInternal error: " + t);
-        }
-        return packageManagerInternal;
-    }
-
-    private static Integer getPackageUidViaPmi(String packageName) {
-        Object pmi = getPackageManagerInternal();
-        if (pmi == null) {
-            XposedBridge.log(TAG + " getPackageUidViaPmi(" + packageName
-                    + "): PackageManagerInternal unavailable");
-            return null;
-        }
-
-        // Signature varies across trees/revisions; try the common ones.
-        Object[][] attempts = {
-                {packageName, 0L, 0},
-                {packageName, 0, 0},
-        };
-        Throwable lastError = null;
-        for (Object[] args : attempts) {
-            try {
-                Object result = XposedHelpers.callMethod(pmi, "getPackageUid", args);
-                if (result instanceof Integer && (Integer) result >= 0) return (Integer) result;
-                XposedBridge.log(TAG + " getPackageUidViaPmi(" + packageName
-                        + ") attempt " + argsToString(args) + " returned " + result);
-            } catch (Throwable t) {
-                lastError = t;
-            }
-        }
-        XposedBridge.log(TAG + " getPackageUidViaPmi(" + packageName
-                + "): all signature attempts failed, last error=" + lastError);
-        return null;
-    }
-
-    private static String argsToString(Object[] args) {
-        StringBuilder sb = new StringBuilder("(");
-        for (int i = 0; i < args.length; i++) {
-            if (i > 0) sb.append(", ");
-            sb.append(args[i]);
-        }
-        return sb.append(")").toString();
-    }
 
     private static boolean isSettingsProcess(int pid) {
         try (BufferedReader reader = new BufferedReader(
@@ -162,35 +97,80 @@ public class HiderModule implements IXposedHookLoadPackage {
     }
 
     /**
-     * Whether `callingUid` should keep seeing `targetPackage` even though it
-     * is in the hidden list: the package looking itself up, or uid 1000
+     * Whether `callingUid` should keep seeing a hidden package whose uid is
+     * `targetUid` (null if unknown — treated as "don't know, so not exempt"):
+     * the package looking itself up (same appId as the caller), or uid 1000
      * (system) from any process other than Settings.
      */
-    private static boolean isCallerExempt(String targetPackage, int callingUid) {
-        try {
-            int callingPid = Binder.getCallingPid();
-            int callingAppId = callingUid % PER_USER_RANGE;
+    private static boolean isCallerExemptByUid(Integer targetUid, int callingUid) {
+        int callingAppId = callingUid % PER_USER_RANGE;
 
-            if (callingAppId == SYSTEM_APP_ID) {
-                boolean settings = isSettingsProcess(callingPid);
-                XposedBridge.log(TAG + " isCallerExempt(" + targetPackage
-                        + "): callingUid=" + callingUid + " pid=" + callingPid
-                        + " -> system uid, isSettingsProcess=" + settings);
-                return !settings;
-            }
-
-            Integer targetUid = getPackageUidViaPmi(targetPackage);
-            boolean exempt = targetUid != null && (targetUid % PER_USER_RANGE) == callingAppId;
-            XposedBridge.log(TAG + " isCallerExempt(" + targetPackage
-                    + "): callingUid=" + callingUid + " pid=" + callingPid
-                    + " callingAppId=" + callingAppId + " targetUid=" + targetUid
-                    + " -> exempt=" + exempt);
-            return exempt;
-        } catch (Throwable t) {
-            XposedBridge.log(TAG + " isCallerExempt(" + targetPackage
-                    + ") threw, defaulting to NOT exempt: " + t);
-            return false;
+        if (callingAppId == SYSTEM_APP_ID) {
+            return !isSettingsProcess(Binder.getCallingPid());
         }
+
+        return targetUid != null && (targetUid % PER_USER_RANGE) == callingAppId;
+    }
+
+    private static Integer extractUid(Object obj) {
+        if (obj == null) return null;
+
+        String[] methods = {"getAppId", "getUid"};
+        for (String method : methods) {
+            try {
+                Object v = XposedHelpers.callMethod(obj, method);
+                if (v instanceof Integer) return (Integer) v;
+            } catch (Throwable ignored) { }
+        }
+
+        String[] fields = {"appId", "uid"};
+        for (String field : fields) {
+            try {
+                Object v = XposedHelpers.getObjectField(obj, field);
+                if (v instanceof Integer) return (Integer) v;
+            } catch (Throwable ignored) { }
+        }
+        return null;
+    }
+
+    /**
+     * Reads a uid straight off a PackageManager result object: ApplicationInfo
+     * has it directly (public field `uid`), PackageInfo and ResolveInfo carry
+     * it one or two fields down (applicationInfo[.applicationInfo].uid).
+     */
+    private static Integer getInfoUid(Object item) {
+        if (item == null) return null;
+
+        try {
+            Object v = XposedHelpers.getObjectField(item, "uid");
+            if (v instanceof Integer) return (Integer) v;
+        } catch (Throwable ignored) { }
+
+        try {
+            Object appInfo = XposedHelpers.getObjectField(item, "applicationInfo");
+            Integer v = extractUidField(appInfo);
+            if (v != null) return v;
+        } catch (Throwable ignored) { }
+
+        try {
+            Object activityInfo = XposedHelpers.getObjectField(item, "activityInfo");
+            if (activityInfo != null) {
+                Object appInfo = XposedHelpers.getObjectField(activityInfo, "applicationInfo");
+                Integer v = extractUidField(appInfo);
+                if (v != null) return v;
+            }
+        } catch (Throwable ignored) { }
+
+        return null;
+    }
+
+    private static Integer extractUidField(Object appInfo) {
+        if (appInfo == null) return null;
+        try {
+            Object v = XposedHelpers.getObjectField(appInfo, "uid");
+            if (v instanceof Integer) return (Integer) v;
+        } catch (Throwable ignored) { }
+        return null;
     }
 
     /**
@@ -220,10 +200,10 @@ public class HiderModule implements IXposedHookLoadPackage {
 
                             String name = extractPackageName(param.args[2]);
                             if (name == null || !hidden.contains(name)) return;
-                            if (isCallerExempt(name, callingUid)) return;
 
-                            XposedBridge.log(TAG + " AppsFilter BLOCKING " + name
-                                    + " from callingUid=" + callingUid);
+                            Integer targetUid = extractUid(param.args[2]);
+                            if (isCallerExemptByUid(targetUid, callingUid)) return;
+
                             param.setResult(true);
                         } catch (Throwable t) {
                             XposedBridge.log(TAG + " AppsFilter error: " + t);
@@ -331,7 +311,8 @@ public class HiderModule implements IXposedHookLoadPackage {
                         @Override
                         protected void afterHookedMethod(MethodHookParam param) {
                             try {
-                                param.setResult(filterPackageNames(param.getResult(), hidden));
+                                param.setResult(filterPackageNamesForUid(
+                                        param.getResult(), param.args, hidden));
                             } catch (Throwable t) {
                                 XposedBridge.log(TAG + " getPackagesForUid error: " + t);
                             }
@@ -350,7 +331,9 @@ public class HiderModule implements IXposedHookLoadPackage {
     /**
      * Blocks forceStopPackage(String, int) and killBackgroundProcesses(String, int)
      * on ActivityManagerService for hidden packages, unless the caller is uid 0
-     * (root) or exempt (the app stopping/killing itself).
+     * (root). These methods only receive a package name, not an info object
+     * with a uid, so there's no cheap self-exemption here; "only root" is
+     * also exactly what was asked for this pair.
      */
     private void hookActivityManagerService(XC_LoadPackage.LoadPackageParam lpparam,
                                             Set<String> hidden) {
@@ -375,13 +358,8 @@ public class HiderModule implements IXposedHookLoadPackage {
                         try {
                             String packageName = (String) param.args[0];
                             if (packageName == null || !hidden.contains(packageName)) return;
+                            if (Binder.getCallingUid() == 0) return; // root allowed
 
-                            int callingUid = Binder.getCallingUid();
-                            if (callingUid == 0) return; // root allowed
-                            if (isCallerExempt(packageName, callingUid)) return;
-
-                            XposedBridge.log(TAG + " " + method.getName() + " BLOCKING "
-                                    + packageName + " from callingUid=" + callingUid);
                             param.setResult(null);
                         } catch (Throwable t) {
                             XposedBridge.log(TAG + " " + method.getName()
@@ -452,11 +430,8 @@ public class HiderModule implements IXposedHookLoadPackage {
         for (Object item : source) {
             String packageName = getInfoPackageName(item);
             boolean isHidden = packageName != null && hidden.contains(packageName);
-            if (!isHidden || isCallerExempt(packageName, callingUid)) {
+            if (!isHidden || isCallerExemptByUid(getInfoUid(item), callingUid)) {
                 output.add(item);
-            } else {
-                XposedBridge.log(TAG + " filteredCopy BLOCKING " + packageName
-                        + " from callingUid=" + callingUid);
             }
         }
         return output;
@@ -482,6 +457,13 @@ public class HiderModule implements IXposedHookLoadPackage {
         return null;
     }
 
+    /**
+     * Lookups run as after-hooks (letting the real call execute first) so the
+     * returned PackageInfo/ApplicationInfo can supply its own uid for
+     * self-exemption — the before-hook version had to guess the uid from
+     * elsewhere and failed when that guess (PackageManagerInternal) wasn't
+     * available on this build.
+     */
     private int hookLookupMethods(Class<?> cls, Set<String> hidden) {
         int count = 0;
         String[] names = {
@@ -501,17 +483,15 @@ public class HiderModule implements IXposedHookLoadPackage {
 
             XposedBridge.hookMethod(method, new XC_MethodHook() {
                 @Override
-                protected void beforeHookedMethod(MethodHookParam param) {
+                protected void afterHookedMethod(MethodHookParam param) {
                     try {
                         String packageName = (String) param.args[0];
                         if (packageName == null || !hidden.contains(packageName)) return;
 
                         int callingUid = Binder.getCallingUid();
-                        if (isCallerExempt(packageName, callingUid)) return;
+                        Integer targetUid = getInfoUid(param.getResult());
+                        if (isCallerExemptByUid(targetUid, callingUid)) return;
 
-                        XposedBridge.log(TAG + " " + method.getName() + " BLOCKING "
-                                + packageName + " from callingUid=" + callingUid
-                                + " pid=" + Binder.getCallingPid());
                         param.setResult(null);
                     } catch (Throwable t) {
                         XposedBridge.log(TAG + " " + method.getName()
@@ -558,7 +538,8 @@ public class HiderModule implements IXposedHookLoadPackage {
                 @Override
                 protected void afterHookedMethod(MethodHookParam param) {
                     try {
-                        param.setResult(filterPackageNames(param.getResult(), hidden));
+                        param.setResult(filterPackageNamesForUid(
+                                param.getResult(), param.args, hidden));
                     } catch (Throwable t) {
                         XposedBridge.log(TAG + " getPackagesForUid error: " + t);
                     }
@@ -569,19 +550,24 @@ public class HiderModule implements IXposedHookLoadPackage {
         return count;
     }
 
-    private String[] filterPackageNames(Object result, Set<String> hidden) {
+    /**
+     * getPackagesForUid(int uid) already hands us the exact uid being
+     * queried as its own argument — no need to resolve one. If the caller is
+     * asking about its own uid, that's self-exemption by definition.
+     */
+    private String[] filterPackageNamesForUid(Object result, Object[] args, Set<String> hidden) {
         if (!(result instanceof String[])) return (String[]) result;
         String[] source = (String[]) result;
+
         int callingUid = Binder.getCallingUid();
+        Integer queriedUid = (args.length > 0 && args[0] instanceof Integer)
+                ? (Integer) args[0] : null;
+        boolean exempt = isCallerExemptByUid(queriedUid, callingUid);
+
         List<String> output = new ArrayList<>(source.length);
         for (String name : source) {
             boolean isHidden = name != null && hidden.contains(name);
-            if (!isHidden || isCallerExempt(name, callingUid)) {
-                output.add(name);
-            } else {
-                XposedBridge.log(TAG + " getPackagesForUid BLOCKING " + name
-                        + " from callingUid=" + callingUid);
-            }
+            if (!isHidden || exempt) output.add(name);
         }
         return output.toArray(new String[0]);
     }
