@@ -1,4 +1,3 @@
-# applist-hider-xposed
 
 Xposed/LSPosed module that applies an additional package-query filtering layer
 inside `system_server` on Android 12 (API 31), targeting the Moto G22.
