@@ -9,6 +9,7 @@ import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import android.os.Binder;
 
@@ -29,7 +30,15 @@ public class HiderModule implements IXposedHookLoadPackage {
     /** Android's per-user uid range (UserHandle.PER_USER_RANGE, @hide). */
     private static final int PER_USER_RANGE = 100000;
     private static final int SYSTEM_APP_ID = 1000;
+
+    /** Isolated processes (renderers, sandboxed services) run in this uid range. */
+    private static final int ISOLATED_APP_ID_MIN = 90000;
+    private static final int ISOLATED_APP_ID_MAX = 99999;
+
     private static final String SETTINGS_PACKAGE = "com.android.settings";
+    private static final String SYSTEMUI_PACKAGE = "com.android.systemui";
+
+    private static final AtomicBoolean loggedNullAppsFilterUid = new AtomicBoolean(false);
 
     /**
      * Set view that always reads HiddenListStore.live at call time, instead
@@ -65,32 +74,29 @@ public class HiderModule implements IXposedHookLoadPackage {
     }
 
     // ---------------------------------------------------------------------
-    // Caller exemptions: a hidden package must still be visible to itself
-    // (self package-manager lookups, e.g. Settings.Secure reading its own
-    // ContentProvider permission, crashed with "Failed to lookup info for
-    // package" before this) and to most of uid 1000/system (e.g.
-    // NotificationManagerService checking the caller, which also crashed) —
-    // except the Settings app process itself, which must keep seeing the
-    // package as absent (criterion 2: no non-root permission changes).
+    // Caller exemptions. A hidden package stays visible to:
+    //  - itself (self lookups, e.g. Settings.Secure reading its own provider);
+    //  - uid 1000/system, except the Settings process (criterion 2);
+    //  - SystemUI (an app uid, but infrastructure: its InstantAppNotifier
+    //    crashed when it asked about the hidden app);
+    //  - isolated processes (renderers/sandboxed services, uid 90000-99999).
+    //    SIMPLE VERSION: any app's isolated process is exempt, so those can
+    //    learn that a hidden package is installed. Mapping each isolated uid
+    //    to its owning app is the more precise alternative (separate branch).
     //
-    // An earlier version resolved the target's uid via PackageManagerInternal
-    // (LocalServices.getService), which failed outright on this Android 12
-    // build: com.android.server.pm.PackageManagerInternal doesn't exist under
-    // that name here (ClassNotFoundException), so self-exemption never
-    // applied and the app crashed looking itself up. Fixed by reading the uid
-    // directly off whatever object the hook already has — PackageSetting,
-    // ApplicationInfo, PackageInfo or ResolveInfo all carry it — instead of
-    // asking a system service for it.
+    // Uids are read off whatever object the hook already has (PackageSetting,
+    // ApplicationInfo, PackageInfo, ResolveInfo) — PackageManagerInternal is
+    // not available on this build.
     // ---------------------------------------------------------------------
 
-    private static boolean isSettingsProcess(int pid) {
+    private static boolean processNameIs(int pid, String expected) {
         try (BufferedReader reader = new BufferedReader(
                 new FileReader("/proc/" + pid + "/cmdline"))) {
             char[] buf = new char[256];
             int n = reader.read(buf);
             if (n <= 0) return false;
             String cmdline = new String(buf, 0, n).split("\u0000")[0];
-            return SETTINGS_PACKAGE.equals(cmdline);
+            return expected.equals(cmdline);
         } catch (Throwable t) {
             return false;
         }
@@ -98,15 +104,22 @@ public class HiderModule implements IXposedHookLoadPackage {
 
     /**
      * Whether `callingUid` should keep seeing a hidden package whose uid is
-     * `targetUid` (null if unknown — treated as "don't know, so not exempt"):
-     * the package looking itself up (same appId as the caller), or uid 1000
-     * (system) from any process other than Settings.
+     * `targetUid` (null if unknown, treated as "not exempt").
      */
     private static boolean isCallerExemptByUid(Integer targetUid, int callingUid) {
         int callingAppId = callingUid % PER_USER_RANGE;
+        int callingPid = Binder.getCallingPid();
 
         if (callingAppId == SYSTEM_APP_ID) {
-            return !isSettingsProcess(Binder.getCallingPid());
+            return !processNameIs(callingPid, SETTINGS_PACKAGE);
+        }
+
+        if (callingAppId >= ISOLATED_APP_ID_MIN && callingAppId <= ISOLATED_APP_ID_MAX) {
+            return true;
+        }
+
+        if (processNameIs(callingPid, SYSTEMUI_PACKAGE)) {
+            return true;
         }
 
         return targetUid != null && (targetUid % PER_USER_RANGE) == callingAppId;
@@ -202,6 +215,11 @@ public class HiderModule implements IXposedHookLoadPackage {
                             if (name == null || !hidden.contains(name)) return;
 
                             Integer targetUid = extractUid(param.args[2]);
+                            if (targetUid == null && loggedNullAppsFilterUid.compareAndSet(false, true)) {
+                                XposedBridge.log(TAG + " AppsFilter: extractUid returned null for "
+                                        + name + " (PackageSetting class="
+                                        + param.args[2].getClass().getName() + ")");
+                            }
                             if (isCallerExemptByUid(targetUid, callingUid)) return;
 
                             param.setResult(true);
@@ -460,9 +478,7 @@ public class HiderModule implements IXposedHookLoadPackage {
     /**
      * Lookups run as after-hooks (letting the real call execute first) so the
      * returned PackageInfo/ApplicationInfo can supply its own uid for
-     * self-exemption — the before-hook version had to guess the uid from
-     * elsewhere and failed when that guess (PackageManagerInternal) wasn't
-     * available on this build.
+     * self-exemption.
      */
     private int hookLookupMethods(Class<?> cls, Set<String> hidden) {
         int count = 0;
@@ -552,8 +568,7 @@ public class HiderModule implements IXposedHookLoadPackage {
 
     /**
      * getPackagesForUid(int uid) already hands us the exact uid being
-     * queried as its own argument — no need to resolve one. If the caller is
-     * asking about its own uid, that's self-exemption by definition.
+     * queried as its own argument — no need to resolve one.
      */
     private String[] filterPackageNamesForUid(Object result, Object[] args, Set<String> hidden) {
         if (!(result instanceof String[])) return (String[]) result;
