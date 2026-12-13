@@ -506,6 +506,13 @@ public class HiderModule implements IXposedHookLoadPackage {
     // ParceledListSlice<ActivityManager.RecentTaskInfo>. No card, nothing to
     // tap (and no blank-icon card either).
     //
+    // ATMS has more than one method named getRecentTasks: the Binder one
+    // (maxNum, flags, userId) -> ParceledListSlice, and an internal no-arg
+    // getter returning the RecentTasks object itself, called constantly
+    // inside system_server. Only the ParceledListSlice-returning overload is
+    // hooked; the getter has no list to filter (and getList() doesn't exist
+    // on it — that was the NoSuchMethodError flood in the log).
+    //
     // The package is read from the task's component fields. For apps with
     // activity-aliases (e.g. ProtonVPN's disguised icons) baseActivity/
     // origActivity/baseIntent hold the ALIAS component while realActivity/
@@ -513,10 +520,11 @@ public class HiderModule implements IXposedHookLoadPackage {
     // any of them matching the hidden list is enough to filter the task.
     //
     // Exemptions reuse isCallerExemptByUid with targetUid=null (RecentTaskInfo
-    // has no app uid): root, system (except Settings), SystemUI. If the
-    // device's Recents UI turns out to run in SystemUI, it will NOT be
-    // filtered — the log line below prints the caller so that shows up.
+    // has no app uid): root, system (except Settings), SystemUI. Confirmed on
+    // device: the Recents caller is com.android.launcher3 (not exempt).
     // ---------------------------------------------------------------------
+
+    private static final String PARCELED_LIST_SLICE = "android.content.pm.ParceledListSlice";
 
     private void hookActivityTaskManagerService(XC_LoadPackage.LoadPackageParam lpparam,
                                                 Set<String> hidden) {
@@ -527,6 +535,12 @@ public class HiderModule implements IXposedHookLoadPackage {
 
             for (Method method : cls.getDeclaredMethods()) {
                 if (!"getRecentTasks".equals(method.getName())) continue;
+
+                if (!PARCELED_LIST_SLICE.equals(method.getReturnType().getName())) {
+                    XposedBridge.log(TAG + " ActivityTaskManagerService.getRecentTasks skipped"
+                            + " (not a list overload): " + method);
+                    continue;
+                }
 
                 XposedBridge.log(TAG + " ActivityTaskManagerService.getRecentTasks found: "
                         + method);
@@ -546,7 +560,7 @@ public class HiderModule implements IXposedHookLoadPackage {
             }
             XposedBridge.log(TAG + " ActivityTaskManagerService hooks: getRecentTasks=" + count);
             if (count == 0) {
-                XposedBridge.log(TAG + " WARNING: getRecentTasks not found");
+                XposedBridge.log(TAG + " WARNING: getRecentTasks (ParceledListSlice) not found");
             }
         } catch (Throwable t) {
             XposedBridge.log(TAG + " failed to hook ActivityTaskManagerService: " + t);
