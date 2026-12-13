@@ -79,6 +79,10 @@ public class HiderModule implements IXposedHookLoadPackage {
 
     // ---------------------------------------------------------------------
     // Caller exemptions. A hidden package stays visible to:
+    //  - uid 0 (root) — the whole point of the module is "only root can see
+    //    or touch hidden packages"; this was missing here (only the
+    //    forceStop/kill hook had it) until `am start -n ...` as root hit
+    //    "Activity class does not exist" and exposed the gap;
     //  - itself (self lookups, e.g. Settings.Secure reading its own provider);
     //  - uid 1000/system, except the Settings process (criterion 2);
     //  - SystemUI (an app uid, but infrastructure: its InstantAppNotifier
@@ -183,6 +187,8 @@ public class HiderModule implements IXposedHookLoadPackage {
      * `targetUid` (null if unknown, treated as "not exempt").
      */
     private static boolean isCallerExemptByUid(Integer targetUid, int callingUid) {
+        if (callingUid == 0) return true; // root sees/can do everything
+
         int callingAppId = callingUid % PER_USER_RANGE;
         int callingPid = Binder.getCallingPid();
 
