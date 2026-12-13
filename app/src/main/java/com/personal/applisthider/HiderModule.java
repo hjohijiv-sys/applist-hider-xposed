@@ -1,200 +1,589 @@
 package com.personal.applisthider;
 
-import android.content.pm.ApplicationInfo;
-import android.content.pm.PackageInfo;
-
+import java.io.BufferedReader;
+import java.io.FileReader;
+import java.lang.reflect.Constructor;
 import java.lang.reflect.Method;
+import java.util.AbstractSet;
+import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
+
+import android.os.Binder;
 
 import de.robv.android.xposed.IXposedHookLoadPackage;
 import de.robv.android.xposed.XC_MethodHook;
-import de.robv.android.xposed.XC_MethodReplacement;
 import de.robv.android.xposed.XposedBridge;
 import de.robv.android.xposed.XposedHelpers;
 import de.robv.android.xposed.callbacks.XC_LoadPackage;
 
 /**
- * Hooka APIs de consulta de pacotes dentro do system_server (processo "android")
- * para que packages na lista de ocultos sumam de listagens e consultas diretas,
- * sem alterar o registro real do PackageManagerService.
- *
- * Alvo: Android 12 (API 31). Específico para essa versão — assinaturas internas
- * mudam entre releases do AOSP/fabricante.
+ * Selectively filters PackageManager query results in system_server.
+ * Target framework: Android 12 / API 31 (Moto G22).
  */
 public class HiderModule implements IXposedHookLoadPackage {
 
     private static final String TAG = "[AppListHider]";
 
+    /** Android's per-user uid range (UserHandle.PER_USER_RANGE, @hide). */
+    private static final int PER_USER_RANGE = 100000;
+    private static final int SYSTEM_APP_ID = 1000;
+
+    /** Isolated processes (renderers, sandboxed services) run in this uid range. */
+    private static final int ISOLATED_APP_ID_MIN = 90000;
+    private static final int ISOLATED_APP_ID_MAX = 99999;
+
+    private static final String SETTINGS_PACKAGE = "com.android.settings";
+    private static final String SYSTEMUI_PACKAGE = "com.android.systemui";
+
+    private static final AtomicBoolean loggedNullAppsFilterUid = new AtomicBoolean(false);
+
+    /**
+     * Set view that always reads HiddenListStore.live at call time, instead
+     * of a snapshot captured when hooks were installed. This is what lets
+     * hidden.list be edited (via HiddenListWatcher) without rebooting.
+     */
+    private static final class LiveHiddenSet extends AbstractSet<String> {
+        @Override public boolean contains(Object o) { return HiddenListStore.live.contains(o); }
+        @Override public int size() { return HiddenListStore.live.size(); }
+        @Override public Iterator<String> iterator() { return HiddenListStore.live.iterator(); }
+    }
+
     @Override
     public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lpparam) {
-        // Só atua dentro do processo do system_server.
-        if (!"android".equals(lpparam.packageName)) {
-            return;
-        }
+        if (!"android".equals(lpparam.packageName)) return;
 
-        Set<String> hidden = HiddenListStore.load();
-        XposedBridge.log(TAG + " carregado, " + hidden.size() + " package(s) na lista de ocultos");
+        HiddenListStore.reload("system_server");
+        XposedBridge.log(TAG + " loaded; " + HiddenListStore.live.size()
+                + " package(s) in hidden list");
+
+        // Hooks are installed unconditionally (even starting from an empty
+        // list): they consult the live set on every call, so a package
+        // added to hidden.list later is picked up without reinstalling
+        // hooks or rebooting.
+        Set<String> hidden = new LiveHiddenSet();
 
         hookAppsFilter(lpparam, hidden);
         hookComputerEngine(lpparam, hidden);
+        hookPackageManagerService(lpparam, hidden);
+        hookActivityManagerService(lpparam, hidden);
+
+        HiddenListWatcher.start();
     }
 
-    /**
-     * AppsFilter#shouldFilterApplication é o ponto central de package visibility
-     * desde o Android 11. Retornar true aqui faz o PMS tratar o package como
-     * filtrado/invisível para o chamador, para praticamente todas as APIs públicas.
-     *
-     * Assinatura em API 31 (pode variar por fabricante — ver fallback abaixo):
-     * boolean shouldFilterApplication(int callingUid, Object callingSetting,
-     *                                  Object targetPkgSetting, int userId)
-     */
-    private void hookAppsFilter(XC_LoadPackage.LoadPackageParam lpparam, Set<String> hidden) {
-        try {
-            Class<?> appsFilterClass = XposedHelpers.findClass(
-                    "com.android.server.pm.AppsFilter", lpparam.classLoader);
+    // ---------------------------------------------------------------------
+    // Caller exemptions. A hidden package stays visible to:
+    //  - itself (self lookups, e.g. Settings.Secure reading its own provider);
+    //  - uid 1000/system, except the Settings process (criterion 2);
+    //  - SystemUI (an app uid, but infrastructure: its InstantAppNotifier
+    //    crashed when it asked about the hidden app);
+    //  - isolated processes (renderers/sandboxed services, uid 90000-99999).
+    //    SIMPLE VERSION: any app's isolated process is exempt, so those can
+    //    learn that a hidden package is installed. Mapping each isolated uid
+    //    to its owning app is the more precise alternative (separate branch).
+    //
+    // Uids are read off whatever object the hook already has (PackageSetting,
+    // ApplicationInfo, PackageInfo, ResolveInfo) — PackageManagerInternal is
+    // not available on this build.
+    // ---------------------------------------------------------------------
 
-            for (Method m : appsFilterClass.getDeclaredMethods()) {
-                if (!"shouldFilterApplication".equals(m.getName())) continue;
-
-                XposedBridge.hookMethod(m, new XC_MethodHook() {
-                    @Override
-                    protected void afterHookedMethod(MethodHookParam param) {
-                        try {
-                            boolean original = (boolean) param.getResult();
-                            if (original) return; // já filtrado, nada a fazer
-
-                            String targetPkgName = extractPackageName(param.args);
-                            if (targetPkgName != null && hidden.contains(targetPkgName)) {
-                                param.setResult(true);
-                            }
-                        } catch (Throwable t) {
-                            XposedBridge.log(TAG + " erro no hook AppsFilter: " + t);
-                        }
-                    }
-                });
-            }
-            XposedBridge.log(TAG + " hook em AppsFilter instalado");
+    private static boolean processNameIs(int pid, String expected) {
+        try (BufferedReader reader = new BufferedReader(
+                new FileReader("/proc/" + pid + "/cmdline"))) {
+            char[] buf = new char[256];
+            int n = reader.read(buf);
+            if (n <= 0) return false;
+            String cmdline = new String(buf, 0, n).split("\u0000")[0];
+            return expected.equals(cmdline);
         } catch (Throwable t) {
-            XposedBridge.log(TAG + " falha ao hookar AppsFilter (API pode ter mudado): " + t);
+            return false;
         }
     }
 
     /**
-     * Tenta extrair o packageName de um PackageSetting/AndroidPackage passado
-     * como argumento. Os nomes internos de campo variam por build; tenta
-     * alguns caminhos comuns via reflection antes de desistir.
+     * Whether `callingUid` should keep seeing a hidden package whose uid is
+     * `targetUid` (null if unknown, treated as "not exempt").
      */
-    private String extractPackageName(Object[] args) {
-        for (Object arg : args) {
-            if (arg == null) continue;
+    private static boolean isCallerExemptByUid(Integer targetUid, int callingUid) {
+        int callingAppId = callingUid % PER_USER_RANGE;
+        int callingPid = Binder.getCallingPid();
+
+        if (callingAppId == SYSTEM_APP_ID) {
+            return !processNameIs(callingPid, SETTINGS_PACKAGE);
+        }
+
+        if (callingAppId >= ISOLATED_APP_ID_MIN && callingAppId <= ISOLATED_APP_ID_MAX) {
+            return true;
+        }
+
+        if (processNameIs(callingPid, SYSTEMUI_PACKAGE)) {
+            return true;
+        }
+
+        return targetUid != null && (targetUid % PER_USER_RANGE) == callingAppId;
+    }
+
+    private static Integer extractUid(Object obj) {
+        if (obj == null) return null;
+
+        String[] methods = {"getAppId", "getUid"};
+        for (String method : methods) {
             try {
-                Object name = XposedHelpers.callMethod(arg, "getPackageName");
-                if (name instanceof String) return (String) name;
-            } catch (Throwable ignored) {}
+                Object v = XposedHelpers.callMethod(obj, method);
+                if (v instanceof Integer) return (Integer) v;
+            } catch (Throwable ignored) { }
+        }
+
+        String[] fields = {"appId", "uid"};
+        for (String field : fields) {
             try {
-                Object name = XposedHelpers.getObjectField(arg, "name");
-                if (name instanceof String) return (String) name;
-            } catch (Throwable ignored) {}
-            try {
-                Object name = XposedHelpers.getObjectField(arg, "packageName");
-                if (name instanceof String) return (String) name;
-            } catch (Throwable ignored) {}
+                Object v = XposedHelpers.getObjectField(obj, field);
+                if (v instanceof Integer) return (Integer) v;
+            } catch (Throwable ignored) { }
         }
         return null;
     }
 
     /**
-     * Hooks de segurança adicionais diretamente em ComputerEngine, para o caso
-     * de chamadas que não passam pelo AppsFilter (ex.: getPackageInfo direto).
-     * Filtra listas retornadas e força NameNotFoundException-like em consultas
-     * pontuais de package oculto.
+     * Reads a uid straight off a PackageManager result object: ApplicationInfo
+     * has it directly (public field `uid`), PackageInfo and ResolveInfo carry
+     * it one or two fields down (applicationInfo[.applicationInfo].uid).
      */
-    private void hookComputerEngine(XC_LoadPackage.LoadPackageParam lpparam, Set<String> hidden) {
-        try {
-            Class<?> computerEngineClass = XposedHelpers.findClass(
-                    "com.android.server.pm.ComputerEngine", lpparam.classLoader);
+    private static Integer getInfoUid(Object item) {
+        if (item == null) return null;
 
-            // getInstalledPackages(int flags, int userId) -> ParceledListSlice<PackageInfo>
-            XposedHelpers.findAndHookMethod(computerEngineClass, "getInstalledPackages",
-                    int.class, int.class, new XC_MethodHook() {
+        try {
+            Object v = XposedHelpers.getObjectField(item, "uid");
+            if (v instanceof Integer) return (Integer) v;
+        } catch (Throwable ignored) { }
+
+        try {
+            Object appInfo = XposedHelpers.getObjectField(item, "applicationInfo");
+            Integer v = extractUidField(appInfo);
+            if (v != null) return v;
+        } catch (Throwable ignored) { }
+
+        try {
+            Object activityInfo = XposedHelpers.getObjectField(item, "activityInfo");
+            if (activityInfo != null) {
+                Object appInfo = XposedHelpers.getObjectField(activityInfo, "applicationInfo");
+                Integer v = extractUidField(appInfo);
+                if (v != null) return v;
+            }
+        } catch (Throwable ignored) { }
+
+        return null;
+    }
+
+    private static Integer extractUidField(Object appInfo) {
+        if (appInfo == null) return null;
+        try {
+            Object v = XposedHelpers.getObjectField(appInfo, "uid");
+            if (v instanceof Integer) return (Integer) v;
+        } catch (Throwable ignored) { }
+        return null;
+    }
+
+    /**
+     * Confirmed device signature:
+     * shouldFilterApplication(int callingUid, SettingBase, PackageSetting, int).
+     * Argument index 2 is the target PackageSetting.
+     */
+    private void hookAppsFilter(XC_LoadPackage.LoadPackageParam lpparam,
+                                Set<String> hidden) {
+        try {
+            Class<?> cls = XposedHelpers.findClass(
+                    "com.android.server.pm.AppsFilter", lpparam.classLoader);
+            int count = 0;
+            for (Method method : cls.getDeclaredMethods()) {
+                if (!"shouldFilterApplication".equals(method.getName())
+                        || method.getParameterTypes().length != 4) continue;
+
+                XposedBridge.hookMethod(method, new XC_MethodHook() {
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam param) {
+                        try {
+                            if (Boolean.TRUE.equals(param.getResult())) return;
+                            if (!(param.args.length > 0 && param.args[0] instanceof Integer)) {
+                                return;
+                            }
+                            int callingUid = (Integer) param.args[0];
+
+                            String name = extractPackageName(param.args[2]);
+                            if (name == null || !hidden.contains(name)) return;
+
+                            Integer targetUid = extractUid(param.args[2]);
+                            if (targetUid == null && loggedNullAppsFilterUid.compareAndSet(false, true)) {
+                                XposedBridge.log(TAG + " AppsFilter: extractUid returned null for "
+                                        + name + " (PackageSetting class="
+                                        + param.args[2].getClass().getName() + ")");
+                            }
+                            if (isCallerExemptByUid(targetUid, callingUid)) return;
+
+                            param.setResult(true);
+                        } catch (Throwable t) {
+                            XposedBridge.log(TAG + " AppsFilter error: " + t);
+                        }
+                    }
+                });
+                count++;
+            }
+            XposedBridge.log(TAG + " AppsFilter hooks installed: " + count);
+            if (count == 0) {
+                XposedBridge.log(TAG + " WARNING: shouldFilterApplication not found");
+            }
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + " failed to hook AppsFilter: " + t);
+        }
+    }
+
+    private String extractPackageName(Object setting) {
+        if (setting == null) return null;
+
+        String[] methods = {"getPackageName", "getName"};
+        for (String method : methods) {
+            try {
+                Object value = XposedHelpers.callMethod(setting, method);
+                if (value instanceof String) return (String) value;
+            } catch (Throwable ignored) { }
+        }
+
+        String[] fields = {"name", "packageName"};
+        for (String field : fields) {
+            try {
+                Object value = XposedHelpers.getObjectField(setting, field);
+                if (value instanceof String) return (String) value;
+            } catch (Throwable ignored) { }
+        }
+
+        try {
+            Object pkg = XposedHelpers.callMethod(setting, "getPkg");
+            if (pkg != null) {
+                Object value = XposedHelpers.callMethod(pkg, "getPackageName");
+                if (value instanceof String) return (String) value;
+            }
+        } catch (Throwable ignored) { }
+        return null;
+    }
+
+    private void hookComputerEngine(XC_LoadPackage.LoadPackageParam lpparam,
+                                    Set<String> hidden) {
+        Class<?> cls = null;
+        String[] candidates = {
+                "com.android.server.pm.PackageManagerService$ComputerEngine",
+                "com.android.server.pm.ComputerEngine"
+        };
+        for (String candidate : candidates) {
+            try {
+                cls = XposedHelpers.findClass(candidate, lpparam.classLoader);
+                XposedBridge.log(TAG + " found ComputerEngine: " + candidate);
+                break;
+            } catch (Throwable ignored) { }
+        }
+        if (cls == null) {
+            XposedBridge.log(TAG + " ERROR: ComputerEngine class not found");
+            return;
+        }
+
+        int listCount = hookListMethods(cls, hidden);
+        int lookupCount = hookLookupMethods(cls, hidden);
+        int resolveCount = hookResolveInfoMethods(cls, hidden);
+        int uidCount = hookPackagesForUidMethods(cls, hidden);
+        XposedBridge.log(TAG + " ComputerEngine hooks: lists=" + listCount
+                + ", lookups=" + lookupCount + ", activities=" + resolveCount
+                + ", uidPackages=" + uidCount);
+    }
+
+    /**
+     * Device inspection shows getInstalledPackages is on ComputerEngine,
+     * while getInstalledApplications is implemented by the outer PMS class.
+     */
+    private void hookPackageManagerService(XC_LoadPackage.LoadPackageParam lpparam,
+                                           Set<String> hidden) {
+        try {
+            Class<?> cls = XposedHelpers.findClass(
+                    "com.android.server.pm.PackageManagerService", lpparam.classLoader);
+            int listCount = 0;
+            int uidCount = 0;
+
+            for (Method method : cls.getDeclaredMethods()) {
+                String name = method.getName();
+                if ("getInstalledApplications".equals(name)
+                        || "getInstalledApplicationsListInternal".equals(name)) {
+                    XposedBridge.hookMethod(method, new XC_MethodHook() {
                         @Override
                         protected void afterHookedMethod(MethodHookParam param) {
-                            filterParceledListSlicePackageInfo(param, hidden);
+                            try {
+                                Object filtered = filterListResult(param.getResult(), hidden);
+                                if (filtered != null) param.setResult(filtered);
+                            } catch (Throwable t) {
+                                XposedBridge.log(TAG + " " + name + " filtering error: " + t);
+                            }
                         }
                     });
-
-            // getInstalledApplications(int flags, int userId, int callingUid) -> ParceledListSlice<ApplicationInfo>
-            try {
-                XposedHelpers.findAndHookMethod(computerEngineClass, "getInstalledApplications",
-                        int.class, int.class, int.class, new XC_MethodHook() {
-                            @Override
-                            protected void afterHookedMethod(MethodHookParam param) {
-                                filterParceledListSliceApplicationInfo(param, hidden);
+                    listCount++;
+                } else if ("getPackagesForUid".equals(name)) {
+                    XposedBridge.hookMethod(method, new XC_MethodHook() {
+                        @Override
+                        protected void afterHookedMethod(MethodHookParam param) {
+                            try {
+                                param.setResult(filterPackageNamesForUid(
+                                        param.getResult(), param.args, hidden));
+                            } catch (Throwable t) {
+                                XposedBridge.log(TAG + " getPackagesForUid error: " + t);
                             }
-                        });
-            } catch (NoSuchMethodError e) {
-                XposedBridge.log(TAG + " assinatura getInstalledApplications diferente, pulando: " + e);
+                        }
+                    });
+                    uidCount++;
+                }
             }
-
-            // getPackageInfo(String packageName, long flags, int userId) -> PackageInfo
-            try {
-                XposedHelpers.findAndHookMethod(computerEngineClass, "getPackageInfo",
-                        String.class, long.class, int.class, new XC_MethodHook() {
-                            @Override
-                            protected void beforeHookedMethod(MethodHookParam param) {
-                                String pkg = (String) param.args[0];
-                                if (hidden.contains(pkg)) {
-                                    param.setResult(null);
-                                }
-                            }
-                        });
-            } catch (NoSuchMethodError e) {
-                XposedBridge.log(TAG + " assinatura getPackageInfo diferente, pulando: " + e);
-            }
-
-            XposedBridge.log(TAG + " hooks em ComputerEngine instalados");
+            XposedBridge.log(TAG + " PackageManagerService hooks: applicationLists="
+                    + listCount + ", uidPackages=" + uidCount);
         } catch (Throwable t) {
-            XposedBridge.log(TAG + " falha ao hookar ComputerEngine (API pode ter mudado): " + t);
+            XposedBridge.log(TAG + " failed to hook PackageManagerService: " + t);
         }
     }
 
-    @SuppressWarnings("unchecked")
-    private void filterParceledListSlicePackageInfo(XC_MethodHook.MethodHookParam param, Set<String> hidden) {
+    /**
+     * Blocks forceStopPackage(String, int) and killBackgroundProcesses(String, int)
+     * on ActivityManagerService for hidden packages, unless the caller is uid 0
+     * (root). These methods only receive a package name, not an info object
+     * with a uid, so there's no cheap self-exemption here; "only root" is
+     * also exactly what was asked for this pair.
+     */
+    private void hookActivityManagerService(XC_LoadPackage.LoadPackageParam lpparam,
+                                            Set<String> hidden) {
         try {
-            Object slice = param.getResult();
-            if (slice == null) return;
-            List<PackageInfo> list = (List<PackageInfo>) XposedHelpers.callMethod(slice, "getList");
-            if (list == null) return;
-            Iterator<PackageInfo> it = list.iterator();
-            while (it.hasNext()) {
-                PackageInfo pi = it.next();
-                if (pi != null && pi.packageName != null && hidden.contains(pi.packageName)) {
-                    it.remove();
+            Class<?> cls = XposedHelpers.findClass(
+                    "com.android.server.am.ActivityManagerService", lpparam.classLoader);
+            int count = 0;
+            String[] names = {"forceStopPackage", "killBackgroundProcesses"};
+
+            for (Method method : cls.getDeclaredMethods()) {
+                boolean match = false;
+                for (String name : names) {
+                    if (name.equals(method.getName())) { match = true; break; }
                 }
+                if (!match) continue;
+                Class<?>[] types = method.getParameterTypes();
+                if (types.length == 0 || types[0] != String.class) continue;
+
+                XposedBridge.hookMethod(method, new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) {
+                        try {
+                            String packageName = (String) param.args[0];
+                            if (packageName == null || !hidden.contains(packageName)) return;
+                            if (Binder.getCallingUid() == 0) return; // root allowed
+
+                            param.setResult(null);
+                        } catch (Throwable t) {
+                            XposedBridge.log(TAG + " " + method.getName()
+                                    + " block error: " + t);
+                        }
+                    }
+                });
+                count++;
+            }
+            XposedBridge.log(TAG + " ActivityManagerService hooks: stop/kill=" + count);
+            if (count == 0) {
+                XposedBridge.log(TAG
+                        + " WARNING: forceStopPackage/killBackgroundProcesses not found");
             }
         } catch (Throwable t) {
-            XposedBridge.log(TAG + " erro ao filtrar getInstalledPackages: " + t);
+            XposedBridge.log(TAG + " failed to hook ActivityManagerService: " + t);
         }
     }
 
-    @SuppressWarnings("unchecked")
-    private void filterParceledListSliceApplicationInfo(XC_MethodHook.MethodHookParam param, Set<String> hidden) {
-        try {
-            Object slice = param.getResult();
-            if (slice == null) return;
-            List<ApplicationInfo> list = (List<ApplicationInfo>) XposedHelpers.callMethod(slice, "getList");
-            if (list == null) return;
-            Iterator<ApplicationInfo> it = list.iterator();
-            while (it.hasNext()) {
-                ApplicationInfo ai = it.next();
-                if (ai != null && ai.packageName != null && hidden.contains(ai.packageName)) {
-                    it.remove();
+    private int hookListMethods(Class<?> cls, Set<String> hidden) {
+        int count = 0;
+        for (Method method : cls.getDeclaredMethods()) {
+            String name = method.getName();
+            if (!"getInstalledPackages".equals(name)
+                    && !"getInstalledApplications".equals(name)) continue;
+
+            XposedBridge.hookMethod(method, new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) {
+                    try {
+                        Object filtered = filterListResult(param.getResult(), hidden);
+                        if (filtered != null) param.setResult(filtered);
+                    } catch (Throwable t) {
+                        XposedBridge.log(TAG + " " + name + " filtering error: " + t);
+                    }
                 }
-            }
-        } catch (Throwable t) {
-            XposedBridge.log(TAG + " erro ao filtrar getInstalledApplications: " + t);
+            });
+            count++;
         }
+        return count;
+    }
+
+    private Object filterListResult(Object result, Set<String> hidden) throws Throwable {
+        if (result == null) return null;
+        if (result instanceof List) return filteredCopy((List<?>) result, hidden);
+
+        Object raw = XposedHelpers.callMethod(result, "getList");
+        if (!(raw instanceof List)) return null;
+
+        List<?> original = (List<?>) raw;
+        List<Object> filtered = filteredCopy(original, hidden);
+        try {
+            Constructor<?> constructor = result.getClass().getDeclaredConstructor(List.class);
+            constructor.setAccessible(true);
+            return constructor.newInstance(filtered);
+        } catch (Throwable ignored) {
+            @SuppressWarnings("unchecked")
+            List<Object> mutable = (List<Object>) original;
+            mutable.clear();
+            mutable.addAll(filtered);
+            return result;
+        }
+    }
+
+    private List<Object> filteredCopy(List<?> source, Set<String> hidden) {
+        int callingUid = Binder.getCallingUid();
+        List<Object> output = new ArrayList<>(source.size());
+        for (Object item : source) {
+            String packageName = getInfoPackageName(item);
+            boolean isHidden = packageName != null && hidden.contains(packageName);
+            if (!isHidden || isCallerExemptByUid(getInfoUid(item), callingUid)) {
+                output.add(item);
+            }
+        }
+        return output;
+    }
+
+    private String getInfoPackageName(Object item) {
+        if (item == null) return null;
+
+        try {
+            Object value = XposedHelpers.getObjectField(item, "packageName");
+            if (value instanceof String) return (String) value;
+        } catch (Throwable ignored) { }
+
+        // ResolveInfo stores the owning package in activityInfo for activity queries.
+        try {
+            Object activityInfo = XposedHelpers.getObjectField(item, "activityInfo");
+            if (activityInfo != null) {
+                Object value = XposedHelpers.getObjectField(activityInfo, "packageName");
+                if (value instanceof String) return (String) value;
+            }
+        } catch (Throwable ignored) { }
+
+        return null;
+    }
+
+    /**
+     * Lookups run as after-hooks (letting the real call execute first) so the
+     * returned PackageInfo/ApplicationInfo can supply its own uid for
+     * self-exemption.
+     */
+    private int hookLookupMethods(Class<?> cls, Set<String> hidden) {
+        int count = 0;
+        String[] names = {
+                "getPackageInfo", "getPackageInfoInternal",
+                "getPackageInfoInternalBody", "getApplicationInfo",
+                "getApplicationInfoInternal", "getApplicationInfoInternalBody"
+        };
+
+        for (Method method : cls.getDeclaredMethods()) {
+            boolean match = false;
+            for (String name : names) {
+                if (name.equals(method.getName())) { match = true; break; }
+            }
+            if (!match) continue;
+            Class<?>[] types = method.getParameterTypes();
+            if (types.length == 0 || types[0] != String.class) continue;
+
+            XposedBridge.hookMethod(method, new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) {
+                    try {
+                        String packageName = (String) param.args[0];
+                        if (packageName == null || !hidden.contains(packageName)) return;
+
+                        int callingUid = Binder.getCallingUid();
+                        Integer targetUid = getInfoUid(param.getResult());
+                        if (isCallerExemptByUid(targetUid, callingUid)) return;
+
+                        param.setResult(null);
+                    } catch (Throwable t) {
+                        XposedBridge.log(TAG + " " + method.getName()
+                                + " lookup hook error: " + t);
+                    }
+                }
+            });
+            count++;
+        }
+        return count;
+    }
+
+    private int hookResolveInfoMethods(Class<?> cls, Set<String> hidden) {
+        int count = 0;
+        for (Method method : cls.getDeclaredMethods()) {
+            if (!"queryIntentActivitiesInternal".equals(method.getName())
+                    || !List.class.isAssignableFrom(method.getReturnType())) continue;
+
+            XposedBridge.hookMethod(method, new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) {
+                    try {
+                        Object result = param.getResult();
+                        if (result instanceof List) {
+                            param.setResult(filteredCopy((List<?>) result, hidden));
+                        }
+                    } catch (Throwable t) {
+                        XposedBridge.log(TAG + " queryIntentActivitiesInternal error: " + t);
+                    }
+                }
+            });
+            count++;
+        }
+        return count;
+    }
+
+    private int hookPackagesForUidMethods(Class<?> cls, Set<String> hidden) {
+        int count = 0;
+        for (Method method : cls.getDeclaredMethods()) {
+            if (!"getPackagesForUid".equals(method.getName())
+                    || method.getReturnType() != String[].class) continue;
+
+            XposedBridge.hookMethod(method, new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) {
+                    try {
+                        param.setResult(filterPackageNamesForUid(
+                                param.getResult(), param.args, hidden));
+                    } catch (Throwable t) {
+                        XposedBridge.log(TAG + " getPackagesForUid error: " + t);
+                    }
+                }
+            });
+            count++;
+        }
+        return count;
+    }
+
+    /**
+     * getPackagesForUid(int uid) already hands us the exact uid being
+     * queried as its own argument — no need to resolve one.
+     */
+    private String[] filterPackageNamesForUid(Object result, Object[] args, Set<String> hidden) {
+        if (!(result instanceof String[])) return (String[]) result;
+        String[] source = (String[]) result;
+
+        int callingUid = Binder.getCallingUid();
+        Integer queriedUid = (args.length > 0 && args[0] instanceof Integer)
+                ? (Integer) args[0] : null;
+        boolean exempt = isCallerExemptByUid(queriedUid, callingUid);
+
+        List<String> output = new ArrayList<>(source.length);
+        for (String name : source) {
+            boolean isHidden = name != null && hidden.contains(name);
+            if (!isHidden || exempt) output.add(name);
+        }
+        return output.toArray(new String[0]);
     }
 }
