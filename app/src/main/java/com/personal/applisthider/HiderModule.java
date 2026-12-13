@@ -13,6 +13,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 
 import android.content.ComponentName;
 import android.content.Intent;
+import android.content.pm.VersionedPackage;
 import android.os.Binder;
 
 import de.robv.android.xposed.IXposedHookLoadPackage;
@@ -39,6 +40,9 @@ public class HiderModule implements IXposedHookLoadPackage {
 
     private static final String SETTINGS_PACKAGE = "com.android.settings";
     private static final String SYSTEMUI_PACKAGE = "com.android.systemui";
+
+    /** PackageManager.DELETE_FAILED_INTERNAL_ERROR, @hide constant, value stable since API 1. */
+    private static final int DELETE_FAILED_INTERNAL_ERROR = -2;
 
     private static final AtomicBoolean loggedNullAppsFilterUid = new AtomicBoolean(false);
     private static final AtomicBoolean loggedIsolatedResolveError = new AtomicBoolean(false);
@@ -76,6 +80,7 @@ public class HiderModule implements IXposedHookLoadPackage {
         hookPackageManagerService(lpparam, hidden);
         hookActivityManagerService(lpparam, hidden);
         hookActivityTaskManagerService(lpparam, hidden);
+        hookUninstall(lpparam, hidden);
 
         HiddenListWatcher.start();
     }
@@ -648,6 +653,115 @@ public class HiderModule implements IXposedHookLoadPackage {
             mutable.clear();
             mutable.addAll(filtered);
             return result;
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // Uninstall. `pm uninstall <pkg>` with no --user resolves to
+    // PackageInstallerService.uninstall(VersionedPackage, callerPackageName,
+    // flags, IntentSender, userId) with userId = UserHandle.USER_ALL (-1),
+    // which goes straight to PackageManagerService.deletePackageVersioned
+    // without consulting AppsFilter/visibility — our existing hooks never see
+    // it, and from the shell (uid 2000) it proceeds unless blocked here.
+    // `pm uninstall --user 0 <pkg>` instead targets one user and already
+    // failed with "not installed for 0" in testing: AppsFilter made the
+    // package invisible to uid 2000 for that user, so PMS couldn't resolve
+    // it — i.e. that path was already covered incidentally.
+    //
+    // Both PackageManagerService.deletePackageVersioned and
+    // PackageInstallerService.uninstall are hooked directly (rather than only
+    // the PMS one) in case OEM/version differences route one without the
+    // other through this exact signature. Only uid 0 (root) may proceed;
+    // everyone else is told DELETE_FAILED_INTERNAL_ERROR via whatever
+    // IPackageDeleteObserver2 the call carries, best-effort.
+    // ---------------------------------------------------------------------
+
+    private void hookUninstall(XC_LoadPackage.LoadPackageParam lpparam, Set<String> hidden) {
+        String[] classes = {
+                "com.android.server.pm.PackageManagerService",
+                "com.android.server.pm.PackageInstallerService"
+        };
+        String[] methodNames = {"deletePackageVersioned", "deletePackage", "uninstall"};
+
+        int totalCount = 0;
+        for (String className : classes) {
+            Class<?> cls;
+            try {
+                cls = XposedHelpers.findClass(className, lpparam.classLoader);
+            } catch (Throwable t) {
+                XposedBridge.log(TAG + " uninstall: class not found: " + className);
+                continue;
+            }
+
+            int count = 0;
+            for (Method method : cls.getDeclaredMethods()) {
+                boolean match = false;
+                for (String name : methodNames) {
+                    if (name.equals(method.getName())) { match = true; break; }
+                }
+                if (!match) continue;
+
+                XposedBridge.hookMethod(method, new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) {
+                        try {
+                            String packageName = extractUninstallPackageName(param.args);
+                            if (packageName == null || !hidden.contains(packageName)) return;
+                            if (Binder.getCallingUid() == 0) return; // root allowed
+
+                            XposedBridge.log(TAG + " blocked uninstall of " + packageName
+                                    + " via " + param.method.getName()
+                                    + " from uid=" + Binder.getCallingUid());
+                            notifyUninstallFailure(param.args, packageName);
+                            param.setResult(null);
+                        } catch (Throwable t) {
+                            XposedBridge.log(TAG + " " + param.method.getName()
+                                    + " uninstall block error: " + t);
+                        }
+                    }
+                });
+                count++;
+            }
+            XposedBridge.log(TAG + " " + className + " uninstall hooks: " + count);
+            totalCount += count;
+        }
+        if (totalCount == 0) {
+            XposedBridge.log(TAG + " WARNING: no uninstall method found to hook");
+        }
+    }
+
+    /**
+     * Pulls the package name out of whichever overload fired: a
+     * VersionedPackage argument (deletePackageVersioned/uninstall), or a
+     * plain String package name (legacy deletePackage).
+     */
+    private static String extractUninstallPackageName(Object[] args) {
+        for (Object arg : args) {
+            if (arg instanceof VersionedPackage) {
+                return ((VersionedPackage) arg).getPackageName();
+            }
+        }
+        for (Object arg : args) {
+            if (arg instanceof String) return (String) arg;
+        }
+        return null;
+    }
+
+    /**
+     * Best-effort: find an IPackageDeleteObserver2 (or anything with an
+     * onPackageDeleted callback) among the call's arguments and report
+     * failure, so the caller (e.g. PackageInstaller UI, `pm uninstall`)
+     * doesn't hang or misreport success. Silently does nothing if no such
+     * argument is found or the callback shape doesn't match.
+     */
+    private static void notifyUninstallFailure(Object[] args, String packageName) {
+        for (Object arg : args) {
+            if (arg == null) continue;
+            try {
+                XposedHelpers.callMethod(arg, "onPackageDeleted",
+                        packageName, DELETE_FAILED_INTERNAL_ERROR, (String) null);
+                return;
+            } catch (Throwable ignored) { }
         }
     }
 
