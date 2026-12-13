@@ -39,6 +39,10 @@ public class HiderModule implements IXposedHookLoadPackage {
     private static final String SYSTEMUI_PACKAGE = "com.android.systemui";
 
     private static final AtomicBoolean loggedNullAppsFilterUid = new AtomicBoolean(false);
+    private static final AtomicBoolean loggedIsolatedResolveError = new AtomicBoolean(false);
+
+    /** Cached ActivityManagerService instance, used to resolve isolated-process owners. */
+    private static volatile Object activityManagerService;
 
     /**
      * Set view that always reads HiddenListStore.live at call time, instead
@@ -79,10 +83,17 @@ public class HiderModule implements IXposedHookLoadPackage {
     //  - uid 1000/system, except the Settings process (criterion 2);
     //  - SystemUI (an app uid, but infrastructure: its InstantAppNotifier
     //    crashed when it asked about the hidden app);
-    //  - isolated processes (renderers/sandboxed services, uid 90000-99999).
-    //    SIMPLE VERSION: any app's isolated process is exempt, so those can
-    //    learn that a hidden package is installed. Mapping each isolated uid
-    //    to its owning app is the more precise alternative (separate branch).
+    //  - isolated processes (renderers/sandboxed services, uid 90000-99999)
+    //    OWNED BY THE SAME APP as the hidden package.
+    //
+    // PRECISE VERSION: an isolated process's owning app is resolved via
+    // ActivityManagerService.mProcessList.mIsolatedProcesses (a
+    // SparseArray<ProcessRecord> keyed by isolated uid; ProcessRecord.info is
+    // the owning ApplicationInfo, confirmed against Android 12 AOSP source:
+    // ProcessList.getIsolatedProcessesLocked reads `app.info.uid` the same
+    // way). An isolated process belonging to a DIFFERENT app than the hidden
+    // package is NOT exempt — unlike the simple version (separate branch),
+    // which exempts every isolated process regardless of owner.
     //
     // Uids are read off whatever object the hook already has (PackageSetting,
     // ApplicationInfo, PackageInfo, ResolveInfo) — PackageManagerInternal is
@@ -103,6 +114,71 @@ public class HiderModule implements IXposedHookLoadPackage {
     }
 
     /**
+     * android.app.ActivityManager.getService() (@hide) returns the Binder
+     * interface for the "activity" service. Called from inside system_server
+     * itself, that Binder call short-circuits to the local object — i.e. the
+     * actual ActivityManagerService instance — rather than a cross-process
+     * proxy, so its fields are reachable by reflection. ActivityManager is a
+     * normal public SDK class, so there's no LocalServices-style classloader
+     * identity problem here (that was specific to a Class-keyed service map).
+     */
+    private static Object getActivityManagerService() {
+        if (activityManagerService != null) return activityManagerService;
+        try {
+            Object service = XposedHelpers.callStaticMethod(
+                    android.app.ActivityManager.class, "getService");
+            if (service == null) {
+                logIsolatedResolveErrorOnce("ActivityManager.getService() returned null");
+                return null;
+            }
+            activityManagerService = service;
+            return service;
+        } catch (Throwable t) {
+            logIsolatedResolveErrorOnce("ActivityManager.getService() error: " + t);
+            return null;
+        }
+    }
+
+    private static void logIsolatedResolveErrorOnce(String message) {
+        if (loggedIsolatedResolveError.compareAndSet(false, true)) {
+            XposedBridge.log(TAG + " resolveIsolatedOwnerUid: " + message);
+        }
+    }
+
+    /**
+     * Resolves the real (owning app's) uid for an isolated process uid, via
+     * ActivityManagerService.mProcessList.mIsolatedProcesses.get(uid).info.uid.
+     * Returns null if the AMS instance, the fields, or the entry itself
+     * (e.g. the process already died) can't be found — callers treat null as
+     * "not exempt", the same safe default as an unresolvable normal uid.
+     */
+    private static Integer resolveIsolatedOwnerUid(int isolatedUid) {
+        Object ams = getActivityManagerService();
+        if (ams == null) return null;
+
+        try {
+            Object processList = XposedHelpers.getObjectField(ams, "mProcessList");
+            Object isolatedProcesses = XposedHelpers.getObjectField(
+                    processList, "mIsolatedProcesses");
+            Object processRecord = XposedHelpers.callMethod(
+                    isolatedProcesses, "get", isolatedUid);
+            if (processRecord == null) return null;
+
+            Object info = XposedHelpers.getObjectField(processRecord, "info");
+            Integer ownerUid = extractUidField(info);
+            if (ownerUid == null) {
+                logIsolatedResolveErrorOnce("ProcessRecord.info.uid not found "
+                        + "(info class=" + (info == null ? "null" : info.getClass().getName())
+                        + ")");
+            }
+            return ownerUid;
+        } catch (Throwable t) {
+            logIsolatedResolveErrorOnce("field/method not found on this build: " + t);
+            return null;
+        }
+    }
+
+    /**
      * Whether `callingUid` should keep seeing a hidden package whose uid is
      * `targetUid` (null if unknown, treated as "not exempt").
      */
@@ -115,7 +191,9 @@ public class HiderModule implements IXposedHookLoadPackage {
         }
 
         if (callingAppId >= ISOLATED_APP_ID_MIN && callingAppId <= ISOLATED_APP_ID_MAX) {
-            return true;
+            Integer ownerUid = resolveIsolatedOwnerUid(callingUid);
+            if (ownerUid == null || targetUid == null) return false;
+            return (ownerUid % PER_USER_RANGE) == (targetUid % PER_USER_RANGE);
         }
 
         if (processNameIs(callingPid, SYSTEMUI_PACKAGE)) {
