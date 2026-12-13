@@ -11,6 +11,8 @@ import java.util.List;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 
+import android.content.ComponentName;
+import android.content.Intent;
 import android.os.Binder;
 
 import de.robv.android.xposed.IXposedHookLoadPackage;
@@ -73,6 +75,7 @@ public class HiderModule implements IXposedHookLoadPackage {
         hookComputerEngine(lpparam, hidden);
         hookPackageManagerService(lpparam, hidden);
         hookActivityManagerService(lpparam, hidden);
+        hookActivityTaskManagerService(lpparam, hidden);
 
         HiddenListWatcher.start();
     }
@@ -114,6 +117,19 @@ public class HiderModule implements IXposedHookLoadPackage {
             return expected.equals(cmdline);
         } catch (Throwable t) {
             return false;
+        }
+    }
+
+    /** Process name from /proc/<pid>/cmdline, or "?" if unreadable (diagnostic logging only). */
+    private static String processName(int pid) {
+        try (BufferedReader reader = new BufferedReader(
+                new FileReader("/proc/" + pid + "/cmdline"))) {
+            char[] buf = new char[256];
+            int n = reader.read(buf);
+            if (n <= 0) return "?";
+            return new String(buf, 0, n).split("\u0000")[0];
+        } catch (Throwable t) {
+            return "?";
         }
     }
 
@@ -478,6 +494,146 @@ public class HiderModule implements IXposedHookLoadPackage {
             }
         } catch (Throwable t) {
             XposedBridge.log(TAG + " failed to hook ActivityManagerService: " + t);
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // Recents. A live task (already in memory) reopened from Recents never
+    // goes through resolveActivity/queryIntentActivities/getPackageInfo, so
+    // the PackageManager hooks above don't see it. Instead of blocking the
+    // tap, the hidden app's task is removed from the list the Launcher asks
+    // for: ActivityTaskManagerService.getRecentTasks(...) returns a
+    // ParceledListSlice<ActivityManager.RecentTaskInfo>. No card, nothing to
+    // tap (and no blank-icon card either).
+    //
+    // The package is read from the task's component fields. For apps with
+    // activity-aliases (e.g. ProtonVPN's disguised icons) baseActivity/
+    // origActivity/baseIntent hold the ALIAS component while realActivity/
+    // topActivity hold the real one; all of them carry the same package, and
+    // any of them matching the hidden list is enough to filter the task.
+    //
+    // Exemptions reuse isCallerExemptByUid with targetUid=null (RecentTaskInfo
+    // has no app uid): root, system (except Settings), SystemUI. If the
+    // device's Recents UI turns out to run in SystemUI, it will NOT be
+    // filtered — the log line below prints the caller so that shows up.
+    // ---------------------------------------------------------------------
+
+    private void hookActivityTaskManagerService(XC_LoadPackage.LoadPackageParam lpparam,
+                                                Set<String> hidden) {
+        try {
+            Class<?> cls = XposedHelpers.findClass(
+                    "com.android.server.wm.ActivityTaskManagerService", lpparam.classLoader);
+            int count = 0;
+
+            for (Method method : cls.getDeclaredMethods()) {
+                if (!"getRecentTasks".equals(method.getName())) continue;
+
+                XposedBridge.log(TAG + " ActivityTaskManagerService.getRecentTasks found: "
+                        + method);
+
+                XposedBridge.hookMethod(method, new XC_MethodHook() {
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam param) {
+                        try {
+                            Object filtered = filterRecentTasksResult(param.getResult(), hidden);
+                            if (filtered != null) param.setResult(filtered);
+                        } catch (Throwable t) {
+                            XposedBridge.log(TAG + " getRecentTasks filtering error: " + t);
+                        }
+                    }
+                });
+                count++;
+            }
+            XposedBridge.log(TAG + " ActivityTaskManagerService hooks: getRecentTasks=" + count);
+            if (count == 0) {
+                XposedBridge.log(TAG + " WARNING: getRecentTasks not found");
+            }
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + " failed to hook ActivityTaskManagerService: " + t);
+        }
+    }
+
+    /**
+     * Returns the hidden package a task belongs to (checking every component
+     * field, since alias tasks split them), or null if it isn't hidden.
+     */
+    private static String hiddenPackageOfTask(Object task, Set<String> hidden) {
+        if (task == null) return null;
+
+        String[] fields = {"realActivity", "topActivity", "baseActivity", "origActivity"};
+        for (String field : fields) {
+            try {
+                Object value = XposedHelpers.getObjectField(task, field);
+                if (value instanceof ComponentName) {
+                    String pkg = ((ComponentName) value).getPackageName();
+                    if (pkg != null && hidden.contains(pkg)) return pkg;
+                }
+            } catch (Throwable ignored) { }
+        }
+
+        try {
+            Object intent = XposedHelpers.getObjectField(task, "baseIntent");
+            if (intent instanceof Intent) {
+                ComponentName component = ((Intent) intent).getComponent();
+                if (component != null) {
+                    String pkg = component.getPackageName();
+                    if (pkg != null && hidden.contains(pkg)) return pkg;
+                }
+            }
+        } catch (Throwable ignored) { }
+
+        return null;
+    }
+
+    /**
+     * Same ParceledListSlice handling as filterListResult, but filters on the
+     * task's component packages. Returns null when nothing needs to change.
+     */
+    private Object filterRecentTasksResult(Object result, Set<String> hidden) throws Throwable {
+        if (result == null) return null;
+
+        Object raw = (result instanceof List)
+                ? result : XposedHelpers.callMethod(result, "getList");
+        if (!(raw instanceof List)) return null;
+
+        List<?> original = (List<?>) raw;
+        int callingUid = Binder.getCallingUid();
+        boolean exempt = isCallerExemptByUid(null, callingUid);
+
+        List<Object> filtered = new ArrayList<>(original.size());
+        int hiddenSeen = 0;
+        String lastPkg = null;
+        for (Object task : original) {
+            String pkg = hiddenPackageOfTask(task, hidden);
+            if (pkg != null) {
+                hiddenSeen++;
+                lastPkg = pkg;
+                if (!exempt) continue;
+            }
+            filtered.add(task);
+        }
+
+        if (hiddenSeen == 0) return null;
+
+        int callingPid = Binder.getCallingPid();
+        XposedBridge.log(TAG + " getRecentTasks: caller uid=" + callingUid
+                + " pid=" + callingPid + " proc=" + processName(callingPid)
+                + " hiddenTasks=" + hiddenSeen + " (" + lastPkg + ")"
+                + " exempt=" + exempt + " total=" + original.size());
+
+        if (exempt) return null;
+        if (result instanceof List) return filtered;
+
+        try {
+            Constructor<?> constructor = result.getClass().getDeclaredConstructor(List.class);
+            constructor.setAccessible(true);
+            return constructor.newInstance(filtered);
+        } catch (Throwable ignored) {
+            @SuppressWarnings("unchecked")
+            List<Object> mutable = (List<Object>) original;
+            mutable.clear();
+            mutable.addAll(filtered);
+            return result;
         }
     }
 
