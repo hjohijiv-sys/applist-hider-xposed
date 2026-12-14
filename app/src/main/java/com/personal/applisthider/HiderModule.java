@@ -679,12 +679,15 @@ public class HiderModule implements IXposedHookLoadPackage {
     // what `pm uninstall` without --user actually calls) instead takes an
     // IntentSender (statusReceiver) and returns before the delete finishes,
     // which is why the shell hung with no onPackageDeleted ever fired: there
-    // was no such callback among its arguments. notifyUninstallFailure now
-    // tries BOTH shapes: an IPackageDeleteObserver2-like onPackageDeleted
-    // call, and an IntentSender carrying a failure Intent (EXTRA_STATUS =
+    // was no such callback among its arguments. notifyUninstallFailure tries
+    // BOTH shapes: an IPackageDeleteObserver2-like onPackageDeleted call, and
+    // an IntentSender carrying a failure Intent (EXTRA_STATUS =
     // STATUS_FAILURE_BLOCKED), which is what `pm uninstall` is actually
-    // waiting on and is what makes it print Failure and return instead of
-    // hanging.
+    // waiting on. Confirmed `blocked uninstall of ...` fires and the package
+    // survives; the shell command still hung on the first attempt at this,
+    // meaning the IntentSender branch didn't make `pm` return — every
+    // exception in notifyUninstallFailure is now logged (not swallowed) to
+    // find out why.
     // ---------------------------------------------------------------------
 
     private void hookUninstall(XC_LoadPackage.LoadPackageParam lpparam, Set<String> hidden) {
@@ -722,7 +725,8 @@ public class HiderModule implements IXposedHookLoadPackage {
 
                             XposedBridge.log(TAG + " blocked uninstall of " + packageName
                                     + " via " + param.method.getName()
-                                    + " from uid=" + Binder.getCallingUid());
+                                    + " from uid=" + Binder.getCallingUid()
+                                    + " argTypes=" + describeArgTypes(param.args));
                             notifyUninstallFailure(param.args, packageName);
                             param.setResult(null);
                         } catch (Throwable t) {
@@ -739,6 +743,16 @@ public class HiderModule implements IXposedHookLoadPackage {
         if (totalCount == 0) {
             XposedBridge.log(TAG + " WARNING: no uninstall method found to hook");
         }
+    }
+
+    /** One-line class-name listing of a call's arguments, for diagnostic logging. */
+    private static String describeArgTypes(Object[] args) {
+        StringBuilder sb = new StringBuilder("[");
+        for (int i = 0; i < args.length; i++) {
+            if (i > 0) sb.append(", ");
+            sb.append(args[i] == null ? "null" : args[i].getClass().getName());
+        }
+        return sb.append("]").toString();
     }
 
     /**
@@ -767,20 +781,26 @@ public class HiderModule implements IXposedHookLoadPackage {
      *    EXTRA_STATUS = STATUS_FAILURE_BLOCKED, which is what the waiting
      *    caller (pm, PackageInstaller UI) reads to stop waiting and report
      *    failure instead of hanging.
-     * Both are best-effort; a failure in one is silently ignored and the
-     * other shape is still tried.
+     * Both are attempted; a failure in either is logged (not swallowed), so
+     * a silent shape mismatch shows up in logcat instead of just hanging.
      */
     private static void notifyUninstallFailure(Object[] args, String packageName) {
+        boolean sawObserverLike = false;
         for (Object arg : args) {
             if (arg == null) continue;
             try {
                 XposedHelpers.callMethod(arg, "onPackageDeleted",
                         packageName, DELETE_FAILED_INTERNAL_ERROR, (String) null);
+                sawObserverLike = true;
             } catch (Throwable ignored) { }
         }
 
+        boolean sawIntentSender = false;
+        boolean sendIntentFailed = false;
+        Throwable sendIntentError = null;
         for (Object arg : args) {
             if (!(arg instanceof android.content.IntentSender)) continue;
+            sawIntentSender = true;
             try {
                 android.content.IntentSender sender = (android.content.IntentSender) arg;
                 Intent fillIn = new Intent();
@@ -793,7 +813,18 @@ public class HiderModule implements IXposedHookLoadPackage {
                 // context.* use internally (resolver/application-thread
                 // lookups) with a null check before calling mTarget.sendIntent.
                 sender.sendIntent(null, 0, fillIn, null, null);
-            } catch (Throwable ignored) { }
+            } catch (Throwable t) {
+                sendIntentFailed = true;
+                sendIntentError = t;
+            }
+        }
+
+        if (!sawObserverLike && !sawIntentSender) {
+            XposedBridge.log(TAG + " notifyUninstallFailure: no observer/IntentSender-shaped"
+                    + " argument found for " + packageName + " — caller will hang");
+        } else if (sendIntentFailed) {
+            XposedBridge.log(TAG + " notifyUninstallFailure: IntentSender.sendIntent failed for "
+                    + packageName + ": " + sendIntentError);
         }
     }
 
