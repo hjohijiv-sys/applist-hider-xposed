@@ -959,9 +959,8 @@ public class HiderModule implements IXposedHookLoadPackage {
     // stop/kill pair: only uid 0 may proceed.
     //
     // killUid takes an appId/uid, not a package name, so the target package
-    // is resolved the same way getPackagesForUid is (via the system
-    // Context's PackageManager, called from inside system_server so it sees
-    // the real/unfiltered list) and checked against the hidden set.
+    // is resolved via resolvePackagesForUid (IPackageManager binder, with a
+    // system-Context fallback) and checked against the hidden set.
     // ---------------------------------------------------------------------
 
     private void hookKillExtras(XC_LoadPackage.LoadPackageParam lpparam, Set<String> hidden) {
@@ -1020,23 +1019,49 @@ public class HiderModule implements IXposedHookLoadPackage {
     }
 
     /**
-     * Resolves whether `uid` belongs to a hidden package, via the system
-     * Context's PackageManager (called from inside system_server, so it
-     * sees the real/unfiltered mapping). Returns the first hidden package
-     * name found for that uid, or null.
+     * Resolves whether `uid` belongs to a hidden package. Returns the first
+     * hidden package name found for that uid, or null.
      */
     private static String firstHiddenPackageForUid(int uid, Set<String> hidden) {
-        Context context = getSystemContext();
-        if (context == null) return null;
+        String[] names = resolvePackagesForUid(uid);
+        if (names == null) return null;
+        for (String name : names) {
+            if (name != null && hidden.contains(name)) return name;
+        }
+        return null;
+    }
+
+    /**
+     * android.app.AppGlobals.getPackageManager() returns the system's
+     * IPackageManager Binder directly; called from inside system_server that
+     * resolves to the real local instance, the same way
+     * ActivityManager.getService() does for AMS. This is tried first because
+     * it works even when no usable Context exists yet (confirmed on device:
+     * systemContext.getPackageManager() returned null in at least one call
+     * path, throwing an NPE from getPackagesForUid). The system Context path
+     * is kept as a fallback in case AppGlobals isn't available on some build.
+     */
+    private static String[] resolvePackagesForUid(int uid) {
         try {
-            String[] names = context.getPackageManager().getPackagesForUid(uid);
-            if (names == null) return null;
-            for (String name : names) {
-                if (name != null && hidden.contains(name)) return name;
+            Class<?> appGlobalsCls = Class.forName("android.app.AppGlobals");
+            Object pmBinder = XposedHelpers.callStaticMethod(appGlobalsCls, "getPackageManager");
+            if (pmBinder != null) {
+                Object result = XposedHelpers.callMethod(pmBinder, "getPackagesForUid", uid);
+                if (result instanceof String[]) return (String[]) result;
+            }
+        } catch (Throwable ignored) {
+            // fall through to the Context-based path below
+        }
+
+        try {
+            Context context = getSystemContext();
+            if (context != null) {
+                android.content.pm.PackageManager pm = context.getPackageManager();
+                if (pm != null) return pm.getPackagesForUid(uid);
             }
         } catch (Throwable t) {
             if (loggedUidPackageResolveError.compareAndSet(false, true)) {
-                XposedBridge.log(TAG + " firstHiddenPackageForUid: error resolving uid "
+                XposedBridge.log(TAG + " resolvePackagesForUid: error resolving uid "
                         + uid + ": " + t);
             }
         }
@@ -1142,20 +1167,41 @@ public class HiderModule implements IXposedHookLoadPackage {
     // Runtime permission revocation. revokeRuntimePermission removes a
     // permission the hidden app was granted at install/runtime — same
     // category of harm as the appops deny above (silently strips access),
-    // so it gets the same "only root" policy. The package name is always
-    // the first String argument across the AOSP overloads seen
-    // (revokeRuntimePermission(String, String, int[, String])).
+    // so it gets the same "only root" policy.
+    //
+    // CONFIRMED ON DEVICE (via strings on services.jar classes2.dex): this
+    // build's revokeRuntimePermission/revokeRuntimePermissionInternal live on
+    // com.android.server.pm.permission.PermissionManagerService, NOT on
+    // PackageManagerService (where a first pass incorrectly looked — that
+    // version installed 0 hooks). The package name is the first String
+    // argument across both the public and the *Internal overload.
     // ---------------------------------------------------------------------
 
     private void hookRevokePermission(XC_LoadPackage.LoadPackageParam lpparam,
                                       Set<String> hidden) {
-        try {
-            Class<?> cls = XposedHelpers.findClass(
-                    "com.android.server.pm.PackageManagerService", lpparam.classLoader);
-            int count = 0;
+        String[] classes = {
+                "com.android.server.pm.permission.PermissionManagerService",
+                "com.android.server.pm.permission.PermissionManagerServiceImpl",
+                "com.android.server.pm.PackageManagerService"
+        };
+        String[] methodNames = {"revokeRuntimePermission", "revokeRuntimePermissionInternal"};
 
+        int totalCount = 0;
+        for (String className : classes) {
+            Class<?> cls;
+            try {
+                cls = XposedHelpers.findClass(className, lpparam.classLoader);
+            } catch (Throwable t) {
+                continue;
+            }
+
+            int count = 0;
             for (Method method : cls.getDeclaredMethods()) {
-                if (!"revokeRuntimePermission".equals(method.getName())) continue;
+                boolean match = false;
+                for (String name : methodNames) {
+                    if (name.equals(method.getName())) { match = true; break; }
+                }
+                if (!match) continue;
                 Class<?>[] types = method.getParameterTypes();
                 if (types.length == 0 || types[0] != String.class) continue;
 
@@ -1167,25 +1213,27 @@ public class HiderModule implements IXposedHookLoadPackage {
                             if (packageName == null || !hidden.contains(packageName)) return;
                             if (Binder.getCallingUid() == 0) return; // root allowed
 
-                            XposedBridge.log(TAG + " blocked revokeRuntimePermission on "
-                                    + packageName + " from uid=" + Binder.getCallingUid());
+                            XposedBridge.log(TAG + " blocked " + param.method.getName()
+                                    + " on " + packageName
+                                    + " from uid=" + Binder.getCallingUid());
                             param.setResult(null);
                         } catch (Throwable t) {
-                            XposedBridge.log(TAG
-                                    + " revokeRuntimePermission block error: " + t);
+                            XposedBridge.log(TAG + " " + method.getName()
+                                    + " block error: " + t);
                         }
                     }
                 });
                 count++;
             }
-            XposedBridge.log(TAG + " PackageManagerService hooks: revokeRuntimePermission="
-                    + count);
-            if (count == 0) {
-                XposedBridge.log(TAG
-                        + " WARNING: revokeRuntimePermission not found on this build");
+            if (count > 0) {
+                XposedBridge.log(TAG + " " + className + " hooks: revokeRuntimePermission="
+                        + count);
             }
-        } catch (Throwable t) {
-            XposedBridge.log(TAG + " failed to hook revokeRuntimePermission: " + t);
+            totalCount += count;
+        }
+        if (totalCount == 0) {
+            XposedBridge.log(TAG + " WARNING: revokeRuntimePermission not found on any"
+                    + " of the candidate classes");
         }
     }
 
