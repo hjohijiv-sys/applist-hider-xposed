@@ -12,6 +12,7 @@ import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import android.content.ComponentName;
+import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageInstaller;
 import android.content.pm.VersionedPackage;
@@ -47,9 +48,13 @@ public class HiderModule implements IXposedHookLoadPackage {
 
     private static final AtomicBoolean loggedNullAppsFilterUid = new AtomicBoolean(false);
     private static final AtomicBoolean loggedIsolatedResolveError = new AtomicBoolean(false);
+    private static final AtomicBoolean loggedSystemContextError = new AtomicBoolean(false);
 
     /** Cached ActivityManagerService instance, used to resolve isolated-process owners. */
     private static volatile Object activityManagerService;
+
+    /** Cached system_server Context, used to send the uninstall-failure IntentSender. */
+    private static volatile Context systemContext;
 
     /**
      * Set view that always reads HiddenListStore.live at call time, instead
@@ -201,6 +206,46 @@ public class HiderModule implements IXposedHookLoadPackage {
         } catch (Throwable t) {
             logIsolatedResolveErrorOnce("field/method not found on this build: " + t);
             return null;
+        }
+    }
+
+    /**
+     * android.app.ActivityThread.currentActivityThread().getSystemContext()
+     * is the standard way for code running inside system_server to obtain a
+     * Context, used internally by many system services. Needed because
+     * IntentSender.sendIntent(context, ...) calls
+     * intent.resolveTypeIfNeeded(context.getContentResolver()) and
+     * context.getIApplicationThread() WITHOUT a null check on `context`
+     * itself in this AOSP version — passing context=null throws an NPE
+     * there (confirmed on device), so a real Context is required.
+     */
+    private static Context getSystemContext() {
+        if (systemContext != null) return systemContext;
+        try {
+            Class<?> activityThreadCls = Class.forName("android.app.ActivityThread");
+            Object activityThread = XposedHelpers.callStaticMethod(
+                    activityThreadCls, "currentActivityThread");
+            if (activityThread == null) {
+                logSystemContextErrorOnce("ActivityThread.currentActivityThread() returned null");
+                return null;
+            }
+            Object context = XposedHelpers.callMethod(activityThread, "getSystemContext");
+            if (!(context instanceof Context)) {
+                logSystemContextErrorOnce("getSystemContext() returned "
+                        + (context == null ? "null" : context.getClass().getName()));
+                return null;
+            }
+            systemContext = (Context) context;
+            return systemContext;
+        } catch (Throwable t) {
+            logSystemContextErrorOnce("error: " + t);
+            return null;
+        }
+    }
+
+    private static void logSystemContextErrorOnce(String message) {
+        if (loggedSystemContextError.compareAndSet(false, true)) {
+            XposedBridge.log(TAG + " getSystemContext: " + message);
         }
     }
 
@@ -677,17 +722,16 @@ public class HiderModule implements IXposedHookLoadPackage {
     // CONFIRMED ON DEVICE: deletePackageVersioned/deletePackage take an
     // IPackageDeleteObserver2; uninstall (PackageInstallerService, this is
     // what `pm uninstall` without --user actually calls) instead takes an
-    // IntentSender (statusReceiver) and returns before the delete finishes,
-    // which is why the shell hung with no onPackageDeleted ever fired: there
-    // was no such callback among its arguments. notifyUninstallFailure tries
-    // BOTH shapes: an IPackageDeleteObserver2-like onPackageDeleted call, and
-    // an IntentSender carrying a failure Intent (EXTRA_STATUS =
-    // STATUS_FAILURE_BLOCKED), which is what `pm uninstall` is actually
-    // waiting on. Confirmed `blocked uninstall of ...` fires and the package
-    // survives; the shell command still hung on the first attempt at this,
-    // meaning the IntentSender branch didn't make `pm` return — every
-    // exception in notifyUninstallFailure is now logged (not swallowed) to
-    // find out why.
+    // IntentSender (statusReceiver). The hidden package survives either way
+    // (blocked uninstall of ... logs and param.setResult(null) skips the real
+    // method), but the first fix of the IntentSender branch itself threw:
+    // IntentSender.sendIntent(context, ...) calls
+    // context.getContentResolver()/context.getIApplicationThread() WITHOUT a
+    // null check on `context` in this AOSP version, so passing context=null
+    // (assuming those calls were null-guarded, which they are not here) blew
+    // up with an NPE and `pm uninstall` kept hanging. Fixed by using a real
+    // Context — ActivityThread.currentActivityThread().getSystemContext(),
+    // the standard way code inside system_server gets one — instead of null.
     // ---------------------------------------------------------------------
 
     private void hookUninstall(XC_LoadPackage.LoadPackageParam lpparam, Set<String> hidden) {
@@ -725,8 +769,7 @@ public class HiderModule implements IXposedHookLoadPackage {
 
                             XposedBridge.log(TAG + " blocked uninstall of " + packageName
                                     + " via " + param.method.getName()
-                                    + " from uid=" + Binder.getCallingUid()
-                                    + " argTypes=" + describeArgTypes(param.args));
+                                    + " from uid=" + Binder.getCallingUid());
                             notifyUninstallFailure(param.args, packageName);
                             param.setResult(null);
                         } catch (Throwable t) {
@@ -743,16 +786,6 @@ public class HiderModule implements IXposedHookLoadPackage {
         if (totalCount == 0) {
             XposedBridge.log(TAG + " WARNING: no uninstall method found to hook");
         }
-    }
-
-    /** One-line class-name listing of a call's arguments, for diagnostic logging. */
-    private static String describeArgTypes(Object[] args) {
-        StringBuilder sb = new StringBuilder("[");
-        for (int i = 0; i < args.length; i++) {
-            if (i > 0) sb.append(", ");
-            sb.append(args[i] == null ? "null" : args[i].getClass().getName());
-        }
-        return sb.append("]").toString();
     }
 
     /**
@@ -780,7 +813,9 @@ public class HiderModule implements IXposedHookLoadPackage {
      *    i.e. plain `pm uninstall`): send it an Intent carrying
      *    EXTRA_STATUS = STATUS_FAILURE_BLOCKED, which is what the waiting
      *    caller (pm, PackageInstaller UI) reads to stop waiting and report
-     *    failure instead of hanging.
+     *    failure instead of hanging. Requires a real system Context (see
+     *    getSystemContext()); if that can't be obtained, the attempt is
+     *    skipped rather than crashing with a null-context NPE.
      * Both are attempted; a failure in either is logged (not swallowed), so
      * a silent shape mismatch shows up in logcat instead of just hanging.
      */
@@ -802,6 +837,7 @@ public class HiderModule implements IXposedHookLoadPackage {
             if (!(arg instanceof android.content.IntentSender)) continue;
             sawIntentSender = true;
             try {
+                Context context = getSystemContext();
                 android.content.IntentSender sender = (android.content.IntentSender) arg;
                 Intent fillIn = new Intent();
                 fillIn.putExtra(PackageInstaller.EXTRA_PACKAGE_NAME, packageName);
@@ -809,10 +845,7 @@ public class HiderModule implements IXposedHookLoadPackage {
                         PackageInstaller.STATUS_FAILURE_BLOCKED);
                 fillIn.putExtra(PackageInstaller.EXTRA_STATUS_MESSAGE,
                         "blocked by applist-hider");
-                // context=null is safe: IntentSender.sendIntent guards every
-                // context.* use internally (resolver/application-thread
-                // lookups) with a null check before calling mTarget.sendIntent.
-                sender.sendIntent(null, 0, fillIn, null, null);
+                sender.sendIntent(context, 0, fillIn, null, null);
             } catch (Throwable t) {
                 sendIntentFailed = true;
                 sendIntentError = t;
