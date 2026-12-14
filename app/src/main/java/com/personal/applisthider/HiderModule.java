@@ -13,6 +13,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 
 import android.content.ComponentName;
 import android.content.Intent;
+import android.content.pm.PackageInstaller;
 import android.content.pm.VersionedPackage;
 import android.os.Binder;
 
@@ -671,9 +672,19 @@ public class HiderModule implements IXposedHookLoadPackage {
     // Both PackageManagerService.deletePackageVersioned and
     // PackageInstallerService.uninstall are hooked directly (rather than only
     // the PMS one) in case OEM/version differences route one without the
-    // other through this exact signature. Only uid 0 (root) may proceed;
-    // everyone else is told DELETE_FAILED_INTERNAL_ERROR via whatever
-    // IPackageDeleteObserver2 the call carries, best-effort.
+    // other through this exact signature. Only uid 0 (root) may proceed.
+    //
+    // CONFIRMED ON DEVICE: deletePackageVersioned/deletePackage take an
+    // IPackageDeleteObserver2; uninstall (PackageInstallerService, this is
+    // what `pm uninstall` without --user actually calls) instead takes an
+    // IntentSender (statusReceiver) and returns before the delete finishes,
+    // which is why the shell hung with no onPackageDeleted ever fired: there
+    // was no such callback among its arguments. notifyUninstallFailure now
+    // tries BOTH shapes: an IPackageDeleteObserver2-like onPackageDeleted
+    // call, and an IntentSender carrying a failure Intent (EXTRA_STATUS =
+    // STATUS_FAILURE_BLOCKED), which is what `pm uninstall` is actually
+    // waiting on and is what makes it print Failure and return instead of
+    // hanging.
     // ---------------------------------------------------------------------
 
     private void hookUninstall(XC_LoadPackage.LoadPackageParam lpparam, Set<String> hidden) {
@@ -748,11 +759,16 @@ public class HiderModule implements IXposedHookLoadPackage {
     }
 
     /**
-     * Best-effort: find an IPackageDeleteObserver2 (or anything with an
-     * onPackageDeleted callback) among the call's arguments and report
-     * failure, so the caller (e.g. PackageInstaller UI, `pm uninstall`)
-     * doesn't hang or misreport success. Silently does nothing if no such
-     * argument is found or the callback shape doesn't match.
+     * Reports failure back to whichever caller is actually waiting:
+     *  - an IPackageDeleteObserver2-like argument (deletePackageVersioned/
+     *    deletePackage): call onPackageDeleted(name, DELETE_FAILED_INTERNAL_ERROR, null);
+     *  - an android.content.IntentSender (PackageInstallerService.uninstall,
+     *    i.e. plain `pm uninstall`): send it an Intent carrying
+     *    EXTRA_STATUS = STATUS_FAILURE_BLOCKED, which is what the waiting
+     *    caller (pm, PackageInstaller UI) reads to stop waiting and report
+     *    failure instead of hanging.
+     * Both are best-effort; a failure in one is silently ignored and the
+     * other shape is still tried.
      */
     private static void notifyUninstallFailure(Object[] args, String packageName) {
         for (Object arg : args) {
@@ -760,7 +776,23 @@ public class HiderModule implements IXposedHookLoadPackage {
             try {
                 XposedHelpers.callMethod(arg, "onPackageDeleted",
                         packageName, DELETE_FAILED_INTERNAL_ERROR, (String) null);
-                return;
+            } catch (Throwable ignored) { }
+        }
+
+        for (Object arg : args) {
+            if (!(arg instanceof android.content.IntentSender)) continue;
+            try {
+                android.content.IntentSender sender = (android.content.IntentSender) arg;
+                Intent fillIn = new Intent();
+                fillIn.putExtra(PackageInstaller.EXTRA_PACKAGE_NAME, packageName);
+                fillIn.putExtra(PackageInstaller.EXTRA_STATUS,
+                        PackageInstaller.STATUS_FAILURE_BLOCKED);
+                fillIn.putExtra(PackageInstaller.EXTRA_STATUS_MESSAGE,
+                        "blocked by applist-hider");
+                // context=null is safe: IntentSender.sendIntent guards every
+                // context.* use internally (resolver/application-thread
+                // lookups) with a null check before calling mTarget.sendIntent.
+                sender.sendIntent(null, 0, fillIn, null, null);
             } catch (Throwable ignored) { }
         }
     }
