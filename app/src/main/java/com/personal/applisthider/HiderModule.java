@@ -87,6 +87,7 @@ public class HiderModule implements IXposedHookLoadPackage {
         hookActivityManagerService(lpparam, hidden);
         hookActivityTaskManagerService(lpparam, hidden);
         hookUninstall(lpparam, hidden);
+        hookClearUserData(lpparam, hidden);
 
         HiddenListWatcher.start();
     }
@@ -529,6 +530,9 @@ public class HiderModule implements IXposedHookLoadPackage {
                             if (packageName == null || !hidden.contains(packageName)) return;
                             if (Binder.getCallingUid() == 0) return; // root allowed
 
+                            XposedBridge.log(TAG + " blocked " + param.method.getName()
+                                    + " of " + packageName
+                                    + " from uid=" + Binder.getCallingUid());
                             param.setResult(null);
                         } catch (Throwable t) {
                             XposedBridge.log(TAG + " " + method.getName()
@@ -858,6 +862,85 @@ public class HiderModule implements IXposedHookLoadPackage {
         } else if (sendIntentFailed) {
             XposedBridge.log(TAG + " notifyUninstallFailure: IntentSender.sendIntent failed for "
                     + packageName + ": " + sendIntentError);
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // pm clear. ActivityManagerService.clearApplicationUserData(...) wipes
+    // the app's data/cache directories without ever going through AppsFilter,
+    // PackageManagerService, or any hook above — confirmed as a real gap on
+    // device: `su 2000 -c "pm clear ch.protonvpn.android"` returned Success
+    // and actually cleared the app's data, same shape of gap as uninstall
+    // before that fix.
+    //
+    // Signature across AOSP versions is
+    // clearApplicationUserData(String packageName, boolean keepState,
+    // IPackageDataObserver observer, int userId) — packageName is always
+    // args[0], and the observer is matched structurally (like the uninstall
+    // hook matches IPackageDeleteObserver2) rather than by exact type, in
+    // case this build's IPackageDataObserver interface isn't on the app's
+    // classpath. Only uid 0 (root) may proceed; same policy as uninstall and
+    // forceStop/kill.
+    // ---------------------------------------------------------------------
+
+    private void hookClearUserData(XC_LoadPackage.LoadPackageParam lpparam, Set<String> hidden) {
+        try {
+            Class<?> cls = XposedHelpers.findClass(
+                    "com.android.server.am.ActivityManagerService", lpparam.classLoader);
+            int count = 0;
+
+            for (Method method : cls.getDeclaredMethods()) {
+                if (!"clearApplicationUserData".equals(method.getName())) continue;
+                Class<?>[] types = method.getParameterTypes();
+                if (types.length == 0 || types[0] != String.class) continue;
+
+                XposedBridge.hookMethod(method, new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) {
+                        try {
+                            String packageName = (String) param.args[0];
+                            if (packageName == null || !hidden.contains(packageName)) return;
+                            if (Binder.getCallingUid() == 0) return; // root allowed
+
+                            XposedBridge.log(TAG + " blocked clearApplicationUserData of "
+                                    + packageName + " from uid=" + Binder.getCallingUid());
+                            notifyClearUserDataFailure(param.args, packageName);
+                            param.setResult(false);
+                        } catch (Throwable t) {
+                            XposedBridge.log(TAG + " clearApplicationUserData block error: " + t);
+                        }
+                    }
+                });
+                count++;
+            }
+            XposedBridge.log(TAG + " ActivityManagerService hooks: clearUserData=" + count);
+            if (count == 0) {
+                XposedBridge.log(TAG + " WARNING: clearApplicationUserData not found");
+            }
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + " failed to hook clearApplicationUserData: " + t);
+        }
+    }
+
+    /**
+     * Reports failure to whichever IPackageDataObserver-shaped argument was
+     * passed (matched structurally by calling onRemoveCompleted, same
+     * approach as notifyUninstallFailure), so the waiting caller (pm,
+     * Settings "Clear data" button) gets a prompt failure instead of hanging
+     * or silently believing the clear succeeded.
+     */
+    private static void notifyClearUserDataFailure(Object[] args, String packageName) {
+        boolean sawObserverLike = false;
+        for (Object arg : args) {
+            if (arg == null) continue;
+            try {
+                XposedHelpers.callMethod(arg, "onRemoveCompleted", packageName, false);
+                sawObserverLike = true;
+            } catch (Throwable ignored) { }
+        }
+        if (!sawObserverLike) {
+            XposedBridge.log(TAG + " notifyClearUserDataFailure: no observer-shaped argument"
+                    + " found for " + packageName + " — caller may hang or time out");
         }
     }
 
