@@ -3,6 +3,7 @@ package com.personal.applisthider;
 import java.io.BufferedReader;
 import java.io.File;
 import java.io.FileReader;
+import java.io.FileWriter;
 import java.io.InputStreamReader;
 import java.util.Collections;
 import java.util.HashSet;
@@ -39,6 +40,65 @@ public final class HiddenListStore {
     /** Re-reads the file and replaces `live` with the new contents. */
     public static void reload(String caller) {
         live = load(caller);
+    }
+
+    /**
+     * Creates the directory and the list file if either is missing, so a
+     * fresh install/boot doesn't need a manual `su -c "mkdir/touch ..."`
+     * step before the module has anything to watch or read. No-op if the
+     * path already exists (file or directory) — never truncates or touches
+     * an existing hidden.list.
+     *
+     * Called from HiderModule.handleLoadPackage, which runs inside
+     * system_server (uid system) — the same privilege level that already
+     * reads/writes under /data/system directly, so no `su` fallback is
+     * needed here (unlike load(), which also runs from the unprivileged
+     * Activity).
+     *
+     * Permissions are set explicitly rather than relying on whatever the
+     * process's open/mkdir default umask happens to be: directory 0700
+     * (owner rwx, so only this uid can list/traverse it — matches
+     * /data/system's own mode), file 0600 (owner rw, no execute, no access
+     * for group/other).
+     */
+    public static void ensureFileExists(String caller) {
+        File file = new File(LIST_PATH);
+        File dir = file.getParentFile();
+
+        try {
+            if (dir != null && !dir.exists()) {
+                if (dir.mkdirs()) {
+                    chmodOwnerOnly(dir, true);
+                    log(caller, "created directory " + dir.getAbsolutePath());
+                } else {
+                    Log.e("AppListHider", "[" + caller + "] failed to create directory "
+                            + dir.getAbsolutePath());
+                    return;
+                }
+            }
+
+            if (!file.exists()) {
+                try (FileWriter writer = new FileWriter(file)) {
+                    writer.write("# applist-hider hidden package list\n"
+                            + "# one package name per line; lines starting with # are ignored\n");
+                }
+                chmodOwnerOnly(file, false);
+                log(caller, "created " + file.getAbsolutePath());
+            }
+        } catch (Throwable error) {
+            Log.e("AppListHider", "[" + caller + "] ensureFileExists failed: "
+                    + error.getClass().getName() + ": "
+                    + String.valueOf(error.getMessage()), error);
+        }
+    }
+
+    private static void chmodOwnerOnly(File target, boolean executable) {
+        target.setReadable(false, false);
+        target.setWritable(false, false);
+        target.setExecutable(false, false);
+        target.setReadable(true, true);
+        target.setWritable(true, true);
+        if (executable) target.setExecutable(true, true);
     }
 
     public static Set<String> load(String caller) {
