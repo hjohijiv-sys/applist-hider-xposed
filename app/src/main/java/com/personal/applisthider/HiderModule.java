@@ -11,6 +11,11 @@ import java.util.List;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 
+import android.content.ComponentName;
+import android.content.Context;
+import android.content.Intent;
+import android.content.pm.PackageInstaller;
+import android.content.pm.VersionedPackage;
 import android.os.Binder;
 
 import de.robv.android.xposed.IXposedHookLoadPackage;
@@ -38,7 +43,19 @@ public class HiderModule implements IXposedHookLoadPackage {
     private static final String SETTINGS_PACKAGE = "com.android.settings";
     private static final String SYSTEMUI_PACKAGE = "com.android.systemui";
 
+    /** PackageManager.DELETE_FAILED_INTERNAL_ERROR, @hide constant, value stable since API 1. */
+    private static final int DELETE_FAILED_INTERNAL_ERROR = -2;
+
     private static final AtomicBoolean loggedNullAppsFilterUid = new AtomicBoolean(false);
+    private static final AtomicBoolean loggedIsolatedResolveError = new AtomicBoolean(false);
+    private static final AtomicBoolean loggedSystemContextError = new AtomicBoolean(false);
+    private static final AtomicBoolean loggedUidPackageResolveError = new AtomicBoolean(false);
+
+    /** Cached ActivityManagerService instance, used to resolve isolated-process owners. */
+    private static volatile Object activityManagerService;
+
+    /** Cached system_server Context, used to send the uninstall-failure IntentSender. */
+    private static volatile Context systemContext;
 
     /**
      * Set view that always reads HiddenListStore.live at call time, instead
@@ -55,6 +72,11 @@ public class HiderModule implements IXposedHookLoadPackage {
     public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lpparam) {
         if (!"android".equals(lpparam.packageName)) return;
 
+        // First boot with the module active: create the dir/file if they
+        // don't exist yet, so there's something for HiddenListStore to read
+        // and for HiddenListWatcher to watch without a manual mkdir/touch.
+        HiddenListStore.ensureFileExists("system_server");
+
         HiddenListStore.reload("system_server");
         XposedBridge.log(TAG + " loaded; " + HiddenListStore.live.size()
                 + " package(s) in hidden list");
@@ -69,20 +91,38 @@ public class HiderModule implements IXposedHookLoadPackage {
         hookComputerEngine(lpparam, hidden);
         hookPackageManagerService(lpparam, hidden);
         hookActivityManagerService(lpparam, hidden);
+        hookActivityTaskManagerService(lpparam, hidden);
+        hookUninstall(lpparam, hidden);
+        hookClearUserData(lpparam, hidden);
+        hookKillExtras(lpparam, hidden);
+        hookAppOps(lpparam, hidden);
+        hookRevokePermission(lpparam, hidden);
+        hookEnableSuspendHidden(lpparam, hidden);
 
         HiddenListWatcher.start();
     }
 
     // ---------------------------------------------------------------------
     // Caller exemptions. A hidden package stays visible to:
+    //  - uid 0 (root) — the whole point of the module is "only root can see
+    //    or touch hidden packages"; this was missing here (only the
+    //    forceStop/kill hook had it) until `am start -n ...` as root hit
+    //    "Activity class does not exist" and exposed the gap;
     //  - itself (self lookups, e.g. Settings.Secure reading its own provider);
     //  - uid 1000/system, except the Settings process (criterion 2);
     //  - SystemUI (an app uid, but infrastructure: its InstantAppNotifier
     //    crashed when it asked about the hidden app);
-    //  - isolated processes (renderers/sandboxed services, uid 90000-99999).
-    //    SIMPLE VERSION: any app's isolated process is exempt, so those can
-    //    learn that a hidden package is installed. Mapping each isolated uid
-    //    to its owning app is the more precise alternative (separate branch).
+    //  - isolated processes (renderers/sandboxed services, uid 90000-99999)
+    //    OWNED BY THE SAME APP as the hidden package.
+    //
+    // PRECISE VERSION: an isolated process's owning app is resolved via
+    // ActivityManagerService.mProcessList.mIsolatedProcesses (a
+    // SparseArray<ProcessRecord> keyed by isolated uid; ProcessRecord.info is
+    // the owning ApplicationInfo, confirmed against Android 12 AOSP source:
+    // ProcessList.getIsolatedProcessesLocked reads `app.info.uid` the same
+    // way). An isolated process belonging to a DIFFERENT app than the hidden
+    // package is NOT exempt — unlike the simple version (separate branch),
+    // which exempts every isolated process regardless of owner.
     //
     // Uids are read off whatever object the hook already has (PackageSetting,
     // ApplicationInfo, PackageInfo, ResolveInfo) — PackageManagerInternal is
@@ -102,11 +142,131 @@ public class HiderModule implements IXposedHookLoadPackage {
         }
     }
 
+    /** Process name from /proc/<pid>/cmdline, or "?" if unreadable (diagnostic logging only). */
+    private static String processName(int pid) {
+        try (BufferedReader reader = new BufferedReader(
+                new FileReader("/proc/" + pid + "/cmdline"))) {
+            char[] buf = new char[256];
+            int n = reader.read(buf);
+            if (n <= 0) return "?";
+            return new String(buf, 0, n).split("\u0000")[0];
+        } catch (Throwable t) {
+            return "?";
+        }
+    }
+
+    /**
+     * android.app.ActivityManager.getService() (@hide) returns the Binder
+     * interface for the "activity" service. Called from inside system_server
+     * itself, that Binder call short-circuits to the local object — i.e. the
+     * actual ActivityManagerService instance — rather than a cross-process
+     * proxy, so its fields are reachable by reflection. ActivityManager is a
+     * normal public SDK class, so there's no LocalServices-style classloader
+     * identity problem here (that was specific to a Class-keyed service map).
+     */
+    private static Object getActivityManagerService() {
+        if (activityManagerService != null) return activityManagerService;
+        try {
+            Object service = XposedHelpers.callStaticMethod(
+                    android.app.ActivityManager.class, "getService");
+            if (service == null) {
+                logIsolatedResolveErrorOnce("ActivityManager.getService() returned null");
+                return null;
+            }
+            activityManagerService = service;
+            return service;
+        } catch (Throwable t) {
+            logIsolatedResolveErrorOnce("ActivityManager.getService() error: " + t);
+            return null;
+        }
+    }
+
+    private static void logIsolatedResolveErrorOnce(String message) {
+        if (loggedIsolatedResolveError.compareAndSet(false, true)) {
+            XposedBridge.log(TAG + " resolveIsolatedOwnerUid: " + message);
+        }
+    }
+
+    /**
+     * Resolves the real (owning app's) uid for an isolated process uid, via
+     * ActivityManagerService.mProcessList.mIsolatedProcesses.get(uid).info.uid.
+     * Returns null if the AMS instance, the fields, or the entry itself
+     * (e.g. the process already died) can't be found — callers treat null as
+     * "not exempt", the same safe default as an unresolvable normal uid.
+     */
+    private static Integer resolveIsolatedOwnerUid(int isolatedUid) {
+        Object ams = getActivityManagerService();
+        if (ams == null) return null;
+
+        try {
+            Object processList = XposedHelpers.getObjectField(ams, "mProcessList");
+            Object isolatedProcesses = XposedHelpers.getObjectField(
+                    processList, "mIsolatedProcesses");
+            Object processRecord = XposedHelpers.callMethod(
+                    isolatedProcesses, "get", isolatedUid);
+            if (processRecord == null) return null;
+
+            Object info = XposedHelpers.getObjectField(processRecord, "info");
+            Integer ownerUid = extractUidField(info);
+            if (ownerUid == null) {
+                logIsolatedResolveErrorOnce("ProcessRecord.info.uid not found "
+                        + "(info class=" + (info == null ? "null" : info.getClass().getName())
+                        + ")");
+            }
+            return ownerUid;
+        } catch (Throwable t) {
+            logIsolatedResolveErrorOnce("field/method not found on this build: " + t);
+            return null;
+        }
+    }
+
+    /**
+     * android.app.ActivityThread.currentActivityThread().getSystemContext()
+     * is the standard way for code running inside system_server to obtain a
+     * Context, used internally by many system services. Needed because
+     * IntentSender.sendIntent(context, ...) calls
+     * intent.resolveTypeIfNeeded(context.getContentResolver()) and
+     * context.getIApplicationThread() WITHOUT a null check on `context`
+     * itself in this AOSP version — passing context=null throws an NPE
+     * there (confirmed on device), so a real Context is required.
+     */
+    private static Context getSystemContext() {
+        if (systemContext != null) return systemContext;
+        try {
+            Class<?> activityThreadCls = Class.forName("android.app.ActivityThread");
+            Object activityThread = XposedHelpers.callStaticMethod(
+                    activityThreadCls, "currentActivityThread");
+            if (activityThread == null) {
+                logSystemContextErrorOnce("ActivityThread.currentActivityThread() returned null");
+                return null;
+            }
+            Object context = XposedHelpers.callMethod(activityThread, "getSystemContext");
+            if (!(context instanceof Context)) {
+                logSystemContextErrorOnce("getSystemContext() returned "
+                        + (context == null ? "null" : context.getClass().getName()));
+                return null;
+            }
+            systemContext = (Context) context;
+            return systemContext;
+        } catch (Throwable t) {
+            logSystemContextErrorOnce("error: " + t);
+            return null;
+        }
+    }
+
+    private static void logSystemContextErrorOnce(String message) {
+        if (loggedSystemContextError.compareAndSet(false, true)) {
+            XposedBridge.log(TAG + " getSystemContext: " + message);
+        }
+    }
+
     /**
      * Whether `callingUid` should keep seeing a hidden package whose uid is
      * `targetUid` (null if unknown, treated as "not exempt").
      */
     private static boolean isCallerExemptByUid(Integer targetUid, int callingUid) {
+        if (callingUid == 0) return true; // root sees/can do everything
+
         int callingAppId = callingUid % PER_USER_RANGE;
         int callingPid = Binder.getCallingPid();
 
@@ -115,7 +275,9 @@ public class HiderModule implements IXposedHookLoadPackage {
         }
 
         if (callingAppId >= ISOLATED_APP_ID_MIN && callingAppId <= ISOLATED_APP_ID_MAX) {
-            return true;
+            Integer ownerUid = resolveIsolatedOwnerUid(callingUid);
+            if (ownerUid == null || targetUid == null) return false;
+            return (ownerUid % PER_USER_RANGE) == (targetUid % PER_USER_RANGE);
         }
 
         if (processNameIs(callingPid, SYSTEMUI_PACKAGE)) {
@@ -378,6 +540,9 @@ public class HiderModule implements IXposedHookLoadPackage {
                             if (packageName == null || !hidden.contains(packageName)) return;
                             if (Binder.getCallingUid() == 0) return; // root allowed
 
+                            XposedBridge.log(TAG + " blocked " + param.method.getName()
+                                    + " of " + packageName
+                                    + " from uid=" + Binder.getCallingUid());
                             param.setResult(null);
                         } catch (Throwable t) {
                             XposedBridge.log(TAG + " " + method.getName()
@@ -394,6 +559,840 @@ public class HiderModule implements IXposedHookLoadPackage {
             }
         } catch (Throwable t) {
             XposedBridge.log(TAG + " failed to hook ActivityManagerService: " + t);
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // Recents. A live task (already in memory) reopened from Recents never
+    // goes through resolveActivity/queryIntentActivities/getPackageInfo, so
+    // the PackageManager hooks above don't see it. Instead of blocking the
+    // tap, the hidden app's task is removed from the list the Launcher asks
+    // for: ActivityTaskManagerService.getRecentTasks(...) returns a
+    // ParceledListSlice<ActivityManager.RecentTaskInfo>. No card, nothing to
+    // tap (and no blank-icon card either).
+    //
+    // ATMS has more than one method named getRecentTasks: the Binder one
+    // (maxNum, flags, userId) -> ParceledListSlice, and an internal no-arg
+    // getter returning the RecentTasks object itself, called constantly
+    // inside system_server. Only the ParceledListSlice-returning overload is
+    // hooked; the getter has no list to filter (and getList() doesn't exist
+    // on it — that was the NoSuchMethodError flood in the log).
+    //
+    // The package is read from the task's component fields. For apps with
+    // activity-aliases (e.g. ProtonVPN's disguised icons) baseActivity/
+    // origActivity/baseIntent hold the ALIAS component while realActivity/
+    // topActivity hold the real one; all of them carry the same package, and
+    // any of them matching the hidden list is enough to filter the task.
+    //
+    // Exemptions reuse isCallerExemptByUid with targetUid=null (RecentTaskInfo
+    // has no app uid): root, system (except Settings), SystemUI. Confirmed on
+    // device: the Recents caller is com.android.launcher3 (not exempt).
+    // ---------------------------------------------------------------------
+
+    private static final String PARCELED_LIST_SLICE = "android.content.pm.ParceledListSlice";
+
+    private void hookActivityTaskManagerService(XC_LoadPackage.LoadPackageParam lpparam,
+                                                Set<String> hidden) {
+        try {
+            Class<?> cls = XposedHelpers.findClass(
+                    "com.android.server.wm.ActivityTaskManagerService", lpparam.classLoader);
+            int count = 0;
+
+            for (Method method : cls.getDeclaredMethods()) {
+                if (!"getRecentTasks".equals(method.getName())) continue;
+
+                if (!PARCELED_LIST_SLICE.equals(method.getReturnType().getName())) {
+                    XposedBridge.log(TAG + " ActivityTaskManagerService.getRecentTasks skipped"
+                            + " (not a list overload): " + method);
+                    continue;
+                }
+
+                XposedBridge.log(TAG + " ActivityTaskManagerService.getRecentTasks found: "
+                        + method);
+
+                XposedBridge.hookMethod(method, new XC_MethodHook() {
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam param) {
+                        try {
+                            Object filtered = filterRecentTasksResult(param.getResult(), hidden);
+                            if (filtered != null) param.setResult(filtered);
+                        } catch (Throwable t) {
+                            XposedBridge.log(TAG + " getRecentTasks filtering error: " + t);
+                        }
+                    }
+                });
+                count++;
+            }
+            XposedBridge.log(TAG + " ActivityTaskManagerService hooks: getRecentTasks=" + count);
+            if (count == 0) {
+                XposedBridge.log(TAG + " WARNING: getRecentTasks (ParceledListSlice) not found");
+            }
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + " failed to hook ActivityTaskManagerService: " + t);
+        }
+    }
+
+    /**
+     * Returns the hidden package a task belongs to (checking every component
+     * field, since alias tasks split them), or null if it isn't hidden.
+     */
+    private static String hiddenPackageOfTask(Object task, Set<String> hidden) {
+        if (task == null) return null;
+
+        String[] fields = {"realActivity", "topActivity", "baseActivity", "origActivity"};
+        for (String field : fields) {
+            try {
+                Object value = XposedHelpers.getObjectField(task, field);
+                if (value instanceof ComponentName) {
+                    String pkg = ((ComponentName) value).getPackageName();
+                    if (pkg != null && hidden.contains(pkg)) return pkg;
+                }
+            } catch (Throwable ignored) { }
+        }
+
+        try {
+            Object intent = XposedHelpers.getObjectField(task, "baseIntent");
+            if (intent instanceof Intent) {
+                ComponentName component = ((Intent) intent).getComponent();
+                if (component != null) {
+                    String pkg = component.getPackageName();
+                    if (pkg != null && hidden.contains(pkg)) return pkg;
+                }
+            }
+        } catch (Throwable ignored) { }
+
+        return null;
+    }
+
+    /**
+     * Same ParceledListSlice handling as filterListResult, but filters on the
+     * task's component packages. Returns null when nothing needs to change.
+     */
+    private Object filterRecentTasksResult(Object result, Set<String> hidden) throws Throwable {
+        if (result == null) return null;
+
+        Object raw = (result instanceof List)
+                ? result : XposedHelpers.callMethod(result, "getList");
+        if (!(raw instanceof List)) return null;
+
+        List<?> original = (List<?>) raw;
+        int callingUid = Binder.getCallingUid();
+        boolean exempt = isCallerExemptByUid(null, callingUid);
+
+        List<Object> filtered = new ArrayList<>(original.size());
+        int hiddenSeen = 0;
+        String lastPkg = null;
+        for (Object task : original) {
+            String pkg = hiddenPackageOfTask(task, hidden);
+            if (pkg != null) {
+                hiddenSeen++;
+                lastPkg = pkg;
+                if (!exempt) continue;
+            }
+            filtered.add(task);
+        }
+
+        if (hiddenSeen == 0) return null;
+
+        int callingPid = Binder.getCallingPid();
+        XposedBridge.log(TAG + " getRecentTasks: caller uid=" + callingUid
+                + " pid=" + callingPid + " proc=" + processName(callingPid)
+                + " hiddenTasks=" + hiddenSeen + " (" + lastPkg + ")"
+                + " exempt=" + exempt + " total=" + original.size());
+
+        if (exempt) return null;
+        if (result instanceof List) return filtered;
+
+        try {
+            Constructor<?> constructor = result.getClass().getDeclaredConstructor(List.class);
+            constructor.setAccessible(true);
+            return constructor.newInstance(filtered);
+        } catch (Throwable ignored) {
+            @SuppressWarnings("unchecked")
+            List<Object> mutable = (List<Object>) original;
+            mutable.clear();
+            mutable.addAll(filtered);
+            return result;
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // Uninstall. `pm uninstall <pkg>` with no --user resolves to
+    // PackageInstallerService.uninstall(VersionedPackage, callerPackageName,
+    // flags, IntentSender, userId) with userId = UserHandle.USER_ALL (-1),
+    // which goes straight to PackageManagerService.deletePackageVersioned
+    // without consulting AppsFilter/visibility — our existing hooks never see
+    // it, and from the shell (uid 2000) it proceeds unless blocked here.
+    // `pm uninstall --user 0 <pkg>` instead targets one user and already
+    // failed with "not installed for 0" in testing: AppsFilter made the
+    // package invisible to uid 2000 for that user, so PMS couldn't resolve
+    // it — i.e. that path was already covered incidentally.
+    //
+    // Both PackageManagerService.deletePackageVersioned and
+    // PackageInstallerService.uninstall are hooked directly (rather than only
+    // the PMS one) in case OEM/version differences route one without the
+    // other through this exact signature. Only uid 0 (root) may proceed.
+    //
+    // CONFIRMED ON DEVICE: deletePackageVersioned/deletePackage take an
+    // IPackageDeleteObserver2; uninstall (PackageInstallerService, this is
+    // what `pm uninstall` without --user actually calls) instead takes an
+    // IntentSender (statusReceiver). The hidden package survives either way
+    // (blocked uninstall of ... logs and param.setResult(null) skips the real
+    // method), but the first fix of the IntentSender branch itself threw:
+    // IntentSender.sendIntent(context, ...) calls
+    // context.getContentResolver()/context.getIApplicationThread() WITHOUT a
+    // null check on `context` in this AOSP version, so passing context=null
+    // (assuming those calls were null-guarded, which they are not here) blew
+    // up with an NPE and `pm uninstall` kept hanging. Fixed by using a real
+    // Context — ActivityThread.currentActivityThread().getSystemContext(),
+    // the standard way code inside system_server gets one — instead of null.
+    // ---------------------------------------------------------------------
+
+    private void hookUninstall(XC_LoadPackage.LoadPackageParam lpparam, Set<String> hidden) {
+        String[] classes = {
+                "com.android.server.pm.PackageManagerService",
+                "com.android.server.pm.PackageInstallerService"
+        };
+        String[] methodNames = {"deletePackageVersioned", "deletePackage", "uninstall"};
+
+        int totalCount = 0;
+        for (String className : classes) {
+            Class<?> cls;
+            try {
+                cls = XposedHelpers.findClass(className, lpparam.classLoader);
+            } catch (Throwable t) {
+                XposedBridge.log(TAG + " uninstall: class not found: " + className);
+                continue;
+            }
+
+            int count = 0;
+            for (Method method : cls.getDeclaredMethods()) {
+                boolean match = false;
+                for (String name : methodNames) {
+                    if (name.equals(method.getName())) { match = true; break; }
+                }
+                if (!match) continue;
+
+                XposedBridge.hookMethod(method, new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) {
+                        try {
+                            String packageName = extractUninstallPackageName(param.args);
+                            if (packageName == null || !hidden.contains(packageName)) return;
+                            if (Binder.getCallingUid() == 0) return; // root allowed
+
+                            XposedBridge.log(TAG + " blocked uninstall of " + packageName
+                                    + " via " + param.method.getName()
+                                    + " from uid=" + Binder.getCallingUid());
+                            notifyUninstallFailure(param.args, packageName);
+                            param.setResult(null);
+                        } catch (Throwable t) {
+                            XposedBridge.log(TAG + " " + param.method.getName()
+                                    + " uninstall block error: " + t);
+                        }
+                    }
+                });
+                count++;
+            }
+            XposedBridge.log(TAG + " " + className + " uninstall hooks: " + count);
+            totalCount += count;
+        }
+        if (totalCount == 0) {
+            XposedBridge.log(TAG + " WARNING: no uninstall method found to hook");
+        }
+    }
+
+    /**
+     * Pulls the package name out of whichever overload fired: a
+     * VersionedPackage argument (deletePackageVersioned/uninstall), or a
+     * plain String package name (legacy deletePackage).
+     */
+    private static String extractUninstallPackageName(Object[] args) {
+        for (Object arg : args) {
+            if (arg instanceof VersionedPackage) {
+                return ((VersionedPackage) arg).getPackageName();
+            }
+        }
+        for (Object arg : args) {
+            if (arg instanceof String) return (String) arg;
+        }
+        return null;
+    }
+
+    /**
+     * Reports failure back to whichever caller is actually waiting:
+     *  - an IPackageDeleteObserver2-like argument (deletePackageVersioned/
+     *    deletePackage): call onPackageDeleted(name, DELETE_FAILED_INTERNAL_ERROR, null);
+     *  - an android.content.IntentSender (PackageInstallerService.uninstall,
+     *    i.e. plain `pm uninstall`): send it an Intent carrying
+     *    EXTRA_STATUS = STATUS_FAILURE_BLOCKED, which is what the waiting
+     *    caller (pm, PackageInstaller UI) reads to stop waiting and report
+     *    failure instead of hanging. Requires a real system Context (see
+     *    getSystemContext()); if that can't be obtained, the attempt is
+     *    skipped rather than crashing with a null-context NPE.
+     * Both are attempted; a failure in either is logged (not swallowed), so
+     * a silent shape mismatch shows up in logcat instead of just hanging.
+     */
+    private static void notifyUninstallFailure(Object[] args, String packageName) {
+        boolean sawObserverLike = false;
+        for (Object arg : args) {
+            if (arg == null) continue;
+            try {
+                XposedHelpers.callMethod(arg, "onPackageDeleted",
+                        packageName, DELETE_FAILED_INTERNAL_ERROR, (String) null);
+                sawObserverLike = true;
+            } catch (Throwable ignored) { }
+        }
+
+        boolean sawIntentSender = false;
+        boolean sendIntentFailed = false;
+        Throwable sendIntentError = null;
+        for (Object arg : args) {
+            if (!(arg instanceof android.content.IntentSender)) continue;
+            sawIntentSender = true;
+            try {
+                Context context = getSystemContext();
+                android.content.IntentSender sender = (android.content.IntentSender) arg;
+                Intent fillIn = new Intent();
+                fillIn.putExtra(PackageInstaller.EXTRA_PACKAGE_NAME, packageName);
+                fillIn.putExtra(PackageInstaller.EXTRA_STATUS,
+                        PackageInstaller.STATUS_FAILURE_BLOCKED);
+                fillIn.putExtra(PackageInstaller.EXTRA_STATUS_MESSAGE,
+                        "blocked by applist-hider");
+                sender.sendIntent(context, 0, fillIn, null, null);
+            } catch (Throwable t) {
+                sendIntentFailed = true;
+                sendIntentError = t;
+            }
+        }
+
+        if (!sawObserverLike && !sawIntentSender) {
+            XposedBridge.log(TAG + " notifyUninstallFailure: no observer/IntentSender-shaped"
+                    + " argument found for " + packageName + " — caller will hang");
+        } else if (sendIntentFailed) {
+            XposedBridge.log(TAG + " notifyUninstallFailure: IntentSender.sendIntent failed for "
+                    + packageName + ": " + sendIntentError);
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // pm clear. ActivityManagerService.clearApplicationUserData(...) wipes
+    // the app's data/cache directories without ever going through AppsFilter,
+    // PackageManagerService, or any hook above — confirmed as a real gap on
+    // device: `su 2000 -c "pm clear ch.protonvpn.android"` returned Success
+    // and actually cleared the app's data, same shape of gap as uninstall
+    // before that fix.
+    //
+    // Signature across AOSP versions is
+    // clearApplicationUserData(String packageName, boolean keepState,
+    // IPackageDataObserver observer, int userId) — packageName is always
+    // args[0], and the observer is matched structurally (like the uninstall
+    // hook matches IPackageDeleteObserver2) rather than by exact type, in
+    // case this build's IPackageDataObserver interface isn't on the app's
+    // classpath. Only uid 0 (root) may proceed; same policy as uninstall and
+    // forceStop/kill.
+    // ---------------------------------------------------------------------
+
+    private void hookClearUserData(XC_LoadPackage.LoadPackageParam lpparam, Set<String> hidden) {
+        try {
+            Class<?> cls = XposedHelpers.findClass(
+                    "com.android.server.am.ActivityManagerService", lpparam.classLoader);
+            int count = 0;
+
+            for (Method method : cls.getDeclaredMethods()) {
+                if (!"clearApplicationUserData".equals(method.getName())) continue;
+                Class<?>[] types = method.getParameterTypes();
+                if (types.length == 0 || types[0] != String.class) continue;
+
+                XposedBridge.hookMethod(method, new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) {
+                        try {
+                            String packageName = (String) param.args[0];
+                            if (packageName == null || !hidden.contains(packageName)) return;
+                            if (Binder.getCallingUid() == 0) return; // root allowed
+
+                            XposedBridge.log(TAG + " blocked clearApplicationUserData of "
+                                    + packageName + " from uid=" + Binder.getCallingUid());
+                            notifyClearUserDataFailure(param.args, packageName);
+                            param.setResult(false);
+                        } catch (Throwable t) {
+                            XposedBridge.log(TAG + " clearApplicationUserData block error: " + t);
+                        }
+                    }
+                });
+                count++;
+            }
+            XposedBridge.log(TAG + " ActivityManagerService hooks: clearUserData=" + count);
+            if (count == 0) {
+                XposedBridge.log(TAG + " WARNING: clearApplicationUserData not found");
+            }
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + " failed to hook clearApplicationUserData: " + t);
+        }
+    }
+
+    /**
+     * Reports failure to whichever IPackageDataObserver-shaped argument was
+     * passed (matched structurally by calling onRemoveCompleted, same
+     * approach as notifyUninstallFailure), so the waiting caller (pm,
+     * Settings "Clear data" button) gets a prompt failure instead of hanging
+     * or silently believing the clear succeeded.
+     */
+    private static void notifyClearUserDataFailure(Object[] args, String packageName) {
+        boolean sawObserverLike = false;
+        for (Object arg : args) {
+            if (arg == null) continue;
+            try {
+                XposedHelpers.callMethod(arg, "onRemoveCompleted", packageName, false);
+                sawObserverLike = true;
+            } catch (Throwable ignored) { }
+        }
+        if (!sawObserverLike) {
+            XposedBridge.log(TAG + " notifyClearUserDataFailure: no observer-shaped argument"
+                    + " found for " + packageName + " — caller may hang or time out");
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // Remaining "stop" vectors not covered by forceStopPackage/
+    // killBackgroundProcesses: killUid(int, int, String) kills every process
+    // of a uid directly (no forceStop bookkeeping to skip), and
+    // killPackageDependents(String, int) tears down whatever declared the
+    // hidden package as an android:sharedUserId/dependent. Both only exposed
+    // on ActivityManagerService in AOSP. Policy matches the existing
+    // stop/kill pair: only uid 0 may proceed.
+    //
+    // killUid takes an appId/uid, not a package name, so the target package
+    // is resolved via resolvePackagesForUid (IPackageManager binder, with a
+    // system-Context fallback) and checked against the hidden set.
+    // ---------------------------------------------------------------------
+
+    private void hookKillExtras(XC_LoadPackage.LoadPackageParam lpparam, Set<String> hidden) {
+        try {
+            Class<?> cls = XposedHelpers.findClass(
+                    "com.android.server.am.ActivityManagerService", lpparam.classLoader);
+            int count = 0;
+
+            for (Method method : cls.getDeclaredMethods()) {
+                String name = method.getName();
+                boolean isKillUid = "killUid".equals(name);
+                boolean isKillDependents = "killPackageDependents".equals(name);
+                if (!isKillUid && !isKillDependents) continue;
+
+                XposedBridge.hookMethod(method, new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) {
+                        try {
+                            if (Binder.getCallingUid() == 0) return; // root allowed
+
+                            String packageName;
+                            if (isKillDependents) {
+                                packageName = (param.args.length > 0
+                                        && param.args[0] instanceof String)
+                                        ? (String) param.args[0] : null;
+                            } else {
+                                // killUid(int appId, int userId, String reason): the
+                                // first int is only the appId (app-id component of a
+                                // uid), not a full uid. For userId != 0 that must be
+                                // recombined as userId * PER_USER_RANGE + appId before
+                                // resolving packages, or it resolves against the wrong
+                                // user (or the wrong uid entirely).
+                                Integer appId = null;
+                                Integer userId = null;
+                                for (Object arg : param.args) {
+                                    if (!(arg instanceof Integer)) continue;
+                                    if (appId == null) {
+                                        appId = (Integer) arg;
+                                    } else if (userId == null) {
+                                        userId = (Integer) arg;
+                                        break;
+                                    }
+                                }
+                                Integer uid = (appId == null) ? null
+                                        : (userId == null ? appId
+                                                : userId * PER_USER_RANGE + appId);
+                                packageName = (uid == null) ? null
+                                        : firstHiddenPackageForUid(uid, hidden);
+                            }
+
+                            if (packageName == null || !hidden.contains(packageName)) return;
+
+                            XposedBridge.log(TAG + " blocked " + name + " of " + packageName
+                                    + " from uid=" + Binder.getCallingUid());
+                            param.setResult(null);
+                        } catch (Throwable t) {
+                            XposedBridge.log(TAG + " " + name + " block error: " + t);
+                        }
+                    }
+                });
+                count++;
+            }
+            XposedBridge.log(TAG + " ActivityManagerService hooks: killUid/killPackageDependents="
+                    + count);
+            if (count == 0) {
+                XposedBridge.log(TAG
+                        + " WARNING: killUid/killPackageDependents not found on this build");
+            }
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + " failed to hook killUid/killPackageDependents: " + t);
+        }
+    }
+
+    /**
+     * Resolves whether `uid` belongs to a hidden package. Returns the first
+     * hidden package name found for that uid, or null.
+     */
+    private static String firstHiddenPackageForUid(int uid, Set<String> hidden) {
+        String[] names = resolvePackagesForUid(uid);
+        if (names == null) return null;
+        for (String name : names) {
+            if (name != null && hidden.contains(name)) return name;
+        }
+        return null;
+    }
+
+    /**
+     * android.app.AppGlobals.getPackageManager() returns the system's
+     * IPackageManager Binder directly; called from inside system_server that
+     * resolves to the real local instance, the same way
+     * ActivityManager.getService() does for AMS. This is tried first because
+     * it works even when no usable Context exists yet (confirmed on device:
+     * systemContext.getPackageManager() returned null in at least one call
+     * path, throwing an NPE from getPackagesForUid). The system Context path
+     * is kept as a fallback in case AppGlobals isn't available on some build.
+     *
+     * Both lookups below re-enter our own hooked getPackagesForUid
+     * (PackageManagerService/ComputerEngine). That hook filters hidden
+     * packages out for whatever the CURRENT Binder calling identity is —
+     * which, without clearing it first, is still the original caller's
+     * (e.g. shell uid 2000) here, since we're running inside its Binder
+     * transaction. That caused a self-inflicted gap: asking "does this uid
+     * have a hidden package?" filtered the hidden package out of the
+     * internal answer too, so this always returned null for a hidden
+     * package's uid, and killUid/setUidMode never fired even once their own
+     * uid-resolution bugs were fixed. Binder.clearCallingIdentity() sets the
+     * calling identity to this process's own (system_server, uid 1000),
+     * which isCallerExemptByUid treats as exempt (system, not the Settings
+     * process) — so the internal lookup sees the hidden package. Always
+     * restored in finally so the ongoing hook's real caller identity isn't
+     * altered for anything after this returns.
+     */
+    private static String[] resolvePackagesForUid(int uid) {
+        long token = Binder.clearCallingIdentity();
+        try {
+            try {
+                Class<?> appGlobalsCls = Class.forName("android.app.AppGlobals");
+                Object pmBinder = XposedHelpers.callStaticMethod(appGlobalsCls, "getPackageManager");
+                if (pmBinder != null) {
+                    Object result = XposedHelpers.callMethod(pmBinder, "getPackagesForUid", uid);
+                    if (result instanceof String[]) return (String[]) result;
+                }
+            } catch (Throwable ignored) {
+                // fall through to the Context-based path below
+            }
+
+            try {
+                Context context = getSystemContext();
+                if (context != null) {
+                    android.content.pm.PackageManager pm = context.getPackageManager();
+                    if (pm != null) return pm.getPackagesForUid(uid);
+                }
+            } catch (Throwable t) {
+                if (loggedUidPackageResolveError.compareAndSet(false, true)) {
+                    XposedBridge.log(TAG + " resolvePackagesForUid: error resolving uid "
+                            + uid + ": " + t);
+                }
+            }
+            return null;
+        } finally {
+            Binder.restoreCallingIdentity(token);
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // AppOps. `appops set <pkg> <op> deny` (AppOpsService.setMode) and
+    // `appops reset <pkg>` (AppOpsService.resetAllModes) can strip a hidden
+    // app's permissions without ever touching PackageManager/AppsFilter —
+    // confirmed on device (CAMERA: ignore survived a deny from uid 2000).
+    // setUidMode(int, int, int) takes no package-name argument at all, only
+    // a uid, so it's resolved the same way killUid is.
+    //
+    // Per scope: only *removing* access matters here (deny/ignore, or a
+    // reset that wipes a previously-set allow back to default). Granting
+    // access (`appops set ... allow`) is out of scope and left alone.
+    // resetAllModes(int userId, String packageName) resets EVERY op for
+    // that package (or, with a null packageName, every package for that
+    // user) back to default — since that can silently undo a deny the user
+    // wanted to keep, it is treated as a removal and blocked the same way.
+    // A null packageName (whole-user reset) can't be matched against a
+    // single hidden package by name, so it is left alone here; if this
+    // path turns out to matter in testing, it needs confirming on-device
+    // (which op/field layout AppOpsService.resetAllModes actually has on
+    // this build) before it can be hooked safely without over-blocking.
+    // ---------------------------------------------------------------------
+
+    private void hookAppOps(XC_LoadPackage.LoadPackageParam lpparam, Set<String> hidden) {
+        try {
+            Class<?> cls = XposedHelpers.findClass(
+                    "com.android.server.appop.AppOpsService", lpparam.classLoader);
+            int count = 0;
+
+            for (Method method : cls.getDeclaredMethods()) {
+                String name = method.getName();
+                boolean isSetMode = "setMode".equals(name);
+                boolean isSetUidMode = "setUidMode".equals(name);
+                boolean isReset = "resetAllModes".equals(name);
+                if (!isSetMode && !isSetUidMode && !isReset) continue;
+
+                XposedBridge.hookMethod(method, new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) {
+                        try {
+                            if (Binder.getCallingUid() == 0) return; // root allowed
+
+                            String packageName = firstStringArg(param.args);
+                            if (packageName == null && isSetUidMode) {
+                                // setUidMode(int code, int uid, int mode): the uid is
+                                // the SECOND int argument, not the first (that one is
+                                // the op code) — using the first int resolved the
+                                // wrong thing (or nothing) and never matched a hidden
+                                // package's uid.
+                                Integer uid = secondIntArg(param.args);
+                                packageName = (uid == null) ? null
+                                        : firstHiddenPackageForUid(uid, hidden);
+                            }
+
+                            if (packageName == null) {
+                                if (isReset) {
+                                    // Whole-user reset, no single package to match —
+                                    // left alone; see note above hookAppOps().
+                                    XposedBridge.log(TAG + " resetAllModes with no package"
+                                            + " argument from uid=" + Binder.getCallingUid()
+                                            + " — not blocked, needs device confirmation");
+                                }
+                                return;
+                            }
+                            if (!hidden.contains(packageName)) return;
+
+                            XposedBridge.log(TAG + " blocked " + name + " on " + packageName
+                                    + " from uid=" + Binder.getCallingUid());
+                            param.setResult(null);
+                        } catch (Throwable t) {
+                            XposedBridge.log(TAG + " " + name + " block error: " + t);
+                        }
+                    }
+                });
+                count++;
+            }
+            XposedBridge.log(TAG + " AppOpsService hooks: setMode/setUidMode/resetAllModes="
+                    + count);
+            if (count == 0) {
+                XposedBridge.log(TAG
+                        + " WARNING: setMode/setUidMode/resetAllModes not found on this build");
+            }
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + " failed to hook AppOpsService: " + t);
+        }
+    }
+
+    private static String firstStringArg(Object[] args) {
+        for (Object arg : args) {
+            if (arg instanceof String) return (String) arg;
+        }
+        return null;
+    }
+
+    private static Integer firstIntArg(Object[] args) {
+        for (Object arg : args) {
+            if (arg instanceof Integer) return (Integer) arg;
+        }
+        return null;
+    }
+
+    /**
+     * Returns the SECOND Integer argument found (by position in the args
+     * array), or null if there isn't one. Needed for signatures where the
+     * leading int is something other than the uid/appId we actually want
+     * (e.g. setUidMode(code, uid, mode) — code comes first).
+     */
+    private static Integer secondIntArg(Object[] args) {
+        boolean sawFirst = false;
+        for (Object arg : args) {
+            if (!(arg instanceof Integer)) continue;
+            if (!sawFirst) {
+                sawFirst = true;
+                continue;
+            }
+            return (Integer) arg;
+        }
+        return null;
+    }
+
+    // ---------------------------------------------------------------------
+    // Runtime permission revocation. revokeRuntimePermission removes a
+    // permission the hidden app was granted at install/runtime — same
+    // category of harm as the appops deny above (silently strips access),
+    // so it gets the same "only root" policy.
+    //
+    // CONFIRMED ON DEVICE (via strings on services.jar classes2.dex): this
+    // build's revokeRuntimePermission/revokeRuntimePermissionInternal live on
+    // com.android.server.pm.permission.PermissionManagerService, NOT on
+    // PackageManagerService (where a first pass incorrectly looked — that
+    // version installed 0 hooks). The package name is the first String
+    // argument across both the public and the *Internal overload.
+    // ---------------------------------------------------------------------
+
+    private void hookRevokePermission(XC_LoadPackage.LoadPackageParam lpparam,
+                                      Set<String> hidden) {
+        String[] classes = {
+                "com.android.server.pm.permission.PermissionManagerService",
+                "com.android.server.pm.permission.PermissionManagerServiceImpl",
+                "com.android.server.pm.PackageManagerService"
+        };
+        String[] methodNames = {"revokeRuntimePermission", "revokeRuntimePermissionInternal"};
+
+        int totalCount = 0;
+        for (String className : classes) {
+            Class<?> cls;
+            try {
+                cls = XposedHelpers.findClass(className, lpparam.classLoader);
+            } catch (Throwable t) {
+                continue;
+            }
+
+            int count = 0;
+            for (Method method : cls.getDeclaredMethods()) {
+                boolean match = false;
+                for (String name : methodNames) {
+                    if (name.equals(method.getName())) { match = true; break; }
+                }
+                if (!match) continue;
+                Class<?>[] types = method.getParameterTypes();
+                if (types.length == 0 || types[0] != String.class) continue;
+
+                XposedBridge.hookMethod(method, new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) {
+                        try {
+                            String packageName = (String) param.args[0];
+                            if (packageName == null || !hidden.contains(packageName)) return;
+                            if (Binder.getCallingUid() == 0) return; // root allowed
+
+                            XposedBridge.log(TAG + " blocked " + param.method.getName()
+                                    + " on " + packageName
+                                    + " from uid=" + Binder.getCallingUid());
+                            param.setResult(null);
+                        } catch (Throwable t) {
+                            XposedBridge.log(TAG + " " + method.getName()
+                                    + " block error: " + t);
+                        }
+                    }
+                });
+                count++;
+            }
+            if (count > 0) {
+                XposedBridge.log(TAG + " " + className + " hooks: revokeRuntimePermission="
+                        + count);
+            }
+            totalCount += count;
+        }
+        if (totalCount == 0) {
+            XposedBridge.log(TAG + " WARNING: revokeRuntimePermission not found on any"
+                    + " of the candidate classes");
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // Disable / suspend / hide-from-PM. Each of these can take the hidden
+    // app out of commission (component/app disabled, suspended, or marked
+    // "hidden" at the PackageSetting level — distinct from this module's own
+    // visibility filtering) without going through uninstall, clear, or
+    // forceStop. All four take the package name (or a ComponentName that
+    // carries one) as their first meaningful argument; "only root" applies
+    // the same as the other destructive hooks.
+    //
+    // setPackagesSuspended takes a String[] of package names — any hidden
+    // package found inside it is enough to block the whole call (AOSP
+    // treats the array as one all-or-nothing operation per caller anyway).
+    // ---------------------------------------------------------------------
+
+    private void hookEnableSuspendHidden(XC_LoadPackage.LoadPackageParam lpparam,
+                                         Set<String> hidden) {
+        try {
+            Class<?> cls = XposedHelpers.findClass(
+                    "com.android.server.pm.PackageManagerService", lpparam.classLoader);
+            int count = 0;
+
+            for (Method method : cls.getDeclaredMethods()) {
+                String name = method.getName();
+                boolean isAppEnabled = "setApplicationEnabledSetting".equals(name);
+                boolean isComponentEnabled = "setComponentEnabledSetting".equals(name);
+                boolean isSuspended = "setPackagesSuspended".equals(name);
+                boolean isHiddenSetting = "setApplicationHiddenSettingAsUser".equals(name);
+                if (!isAppEnabled && !isComponentEnabled && !isSuspended && !isHiddenSetting) {
+                    continue;
+                }
+
+                XposedBridge.hookMethod(method, new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) {
+                        try {
+                            if (Binder.getCallingUid() == 0) return; // root allowed
+
+                            String hit = null;
+                            if (isSuspended) {
+                                for (Object arg : param.args) {
+                                    if (!(arg instanceof String[])) continue;
+                                    for (String pkg : (String[]) arg) {
+                                        if (pkg != null && hidden.contains(pkg)) {
+                                            hit = pkg;
+                                            break;
+                                        }
+                                    }
+                                }
+                            } else if (isComponentEnabled) {
+                                for (Object arg : param.args) {
+                                    if (arg instanceof ComponentName) {
+                                        String pkg = ((ComponentName) arg).getPackageName();
+                                        if (pkg != null && hidden.contains(pkg)) hit = pkg;
+                                        break;
+                                    }
+                                }
+                            } else {
+                                String packageName = firstStringArg(param.args);
+                                if (packageName != null && hidden.contains(packageName)) {
+                                    hit = packageName;
+                                }
+                            }
+
+                            if (hit == null) return;
+
+                            XposedBridge.log(TAG + " blocked " + name + " on " + hit
+                                    + " from uid=" + Binder.getCallingUid());
+                            if (isSuspended) {
+                                // String[] failedPackages return type: nothing failed to
+                                // "unsuspend" since nothing was done, but report the hit
+                                // as failed so the caller doesn't believe it succeeded.
+                                param.setResult(new String[]{hit});
+                            } else {
+                                param.setResult(null);
+                            }
+                        } catch (Throwable t) {
+                            XposedBridge.log(TAG + " " + name + " block error: " + t);
+                        }
+                    }
+                });
+                count++;
+            }
+            XposedBridge.log(TAG + " PackageManagerService hooks: enable/suspend/hidden=" + count);
+            if (count == 0) {
+                XposedBridge.log(TAG + " WARNING: setApplicationEnabledSetting/"
+                        + "setComponentEnabledSetting/setPackagesSuspended/"
+                        + "setApplicationHiddenSettingAsUser not found on this build");
+            }
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + " failed to hook enable/suspend/hidden setters: " + t);
         }
     }
 
