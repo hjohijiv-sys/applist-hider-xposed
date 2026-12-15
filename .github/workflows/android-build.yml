@@ -3,10 +3,11 @@ name: Android CI
 on:
   push:
     branches:
-      - experiments/android12-pms-hooks
+      - main
+      - "experiments/**"
   pull_request:
     branches:
-      - experiments/android12-pms-hooks
+      - main
   workflow_dispatch:
 
 permissions:
