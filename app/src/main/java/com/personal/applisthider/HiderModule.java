@@ -992,10 +992,26 @@ public class HiderModule implements IXposedHookLoadPackage {
                                         && param.args[0] instanceof String)
                                         ? (String) param.args[0] : null;
                             } else {
-                                Integer uid = null;
+                                // killUid(int appId, int userId, String reason): the
+                                // first int is only the appId (app-id component of a
+                                // uid), not a full uid. For userId != 0 that must be
+                                // recombined as userId * PER_USER_RANGE + appId before
+                                // resolving packages, or it resolves against the wrong
+                                // user (or the wrong uid entirely).
+                                Integer appId = null;
+                                Integer userId = null;
                                 for (Object arg : param.args) {
-                                    if (arg instanceof Integer) { uid = (Integer) arg; break; }
+                                    if (!(arg instanceof Integer)) continue;
+                                    if (appId == null) {
+                                        appId = (Integer) arg;
+                                    } else if (userId == null) {
+                                        userId = (Integer) arg;
+                                        break;
+                                    }
                                 }
+                                Integer uid = (appId == null) ? null
+                                        : (userId == null ? appId
+                                                : userId * PER_USER_RANGE + appId);
                                 packageName = (uid == null) ? null
                                         : firstHiddenPackageForUid(uid, hidden);
                             }
@@ -1045,32 +1061,53 @@ public class HiderModule implements IXposedHookLoadPackage {
      * systemContext.getPackageManager() returned null in at least one call
      * path, throwing an NPE from getPackagesForUid). The system Context path
      * is kept as a fallback in case AppGlobals isn't available on some build.
+     *
+     * Both lookups below re-enter our own hooked getPackagesForUid
+     * (PackageManagerService/ComputerEngine). That hook filters hidden
+     * packages out for whatever the CURRENT Binder calling identity is —
+     * which, without clearing it first, is still the original caller's
+     * (e.g. shell uid 2000) here, since we're running inside its Binder
+     * transaction. That caused a self-inflicted gap: asking "does this uid
+     * have a hidden package?" filtered the hidden package out of the
+     * internal answer too, so this always returned null for a hidden
+     * package's uid, and killUid/setUidMode never fired even once their own
+     * uid-resolution bugs were fixed. Binder.clearCallingIdentity() sets the
+     * calling identity to this process's own (system_server, uid 1000),
+     * which isCallerExemptByUid treats as exempt (system, not the Settings
+     * process) — so the internal lookup sees the hidden package. Always
+     * restored in finally so the ongoing hook's real caller identity isn't
+     * altered for anything after this returns.
      */
     private static String[] resolvePackagesForUid(int uid) {
+        long token = Binder.clearCallingIdentity();
         try {
-            Class<?> appGlobalsCls = Class.forName("android.app.AppGlobals");
-            Object pmBinder = XposedHelpers.callStaticMethod(appGlobalsCls, "getPackageManager");
-            if (pmBinder != null) {
-                Object result = XposedHelpers.callMethod(pmBinder, "getPackagesForUid", uid);
-                if (result instanceof String[]) return (String[]) result;
+            try {
+                Class<?> appGlobalsCls = Class.forName("android.app.AppGlobals");
+                Object pmBinder = XposedHelpers.callStaticMethod(appGlobalsCls, "getPackageManager");
+                if (pmBinder != null) {
+                    Object result = XposedHelpers.callMethod(pmBinder, "getPackagesForUid", uid);
+                    if (result instanceof String[]) return (String[]) result;
+                }
+            } catch (Throwable ignored) {
+                // fall through to the Context-based path below
             }
-        } catch (Throwable ignored) {
-            // fall through to the Context-based path below
-        }
 
-        try {
-            Context context = getSystemContext();
-            if (context != null) {
-                android.content.pm.PackageManager pm = context.getPackageManager();
-                if (pm != null) return pm.getPackagesForUid(uid);
+            try {
+                Context context = getSystemContext();
+                if (context != null) {
+                    android.content.pm.PackageManager pm = context.getPackageManager();
+                    if (pm != null) return pm.getPackagesForUid(uid);
+                }
+            } catch (Throwable t) {
+                if (loggedUidPackageResolveError.compareAndSet(false, true)) {
+                    XposedBridge.log(TAG + " resolvePackagesForUid: error resolving uid "
+                            + uid + ": " + t);
+                }
             }
-        } catch (Throwable t) {
-            if (loggedUidPackageResolveError.compareAndSet(false, true)) {
-                XposedBridge.log(TAG + " resolvePackagesForUid: error resolving uid "
-                        + uid + ": " + t);
-            }
+            return null;
+        } finally {
+            Binder.restoreCallingIdentity(token);
         }
-        return null;
     }
 
     // ---------------------------------------------------------------------
@@ -1116,7 +1153,12 @@ public class HiderModule implements IXposedHookLoadPackage {
 
                             String packageName = firstStringArg(param.args);
                             if (packageName == null && isSetUidMode) {
-                                Integer uid = firstIntArg(param.args);
+                                // setUidMode(int code, int uid, int mode): the uid is
+                                // the SECOND int argument, not the first (that one is
+                                // the op code) — using the first int resolved the
+                                // wrong thing (or nothing) and never matched a hidden
+                                // package's uid.
+                                Integer uid = secondIntArg(param.args);
                                 packageName = (uid == null) ? null
                                         : firstHiddenPackageForUid(uid, hidden);
                             }
@@ -1164,6 +1206,25 @@ public class HiderModule implements IXposedHookLoadPackage {
     private static Integer firstIntArg(Object[] args) {
         for (Object arg : args) {
             if (arg instanceof Integer) return (Integer) arg;
+        }
+        return null;
+    }
+
+    /**
+     * Returns the SECOND Integer argument found (by position in the args
+     * array), or null if there isn't one. Needed for signatures where the
+     * leading int is something other than the uid/appId we actually want
+     * (e.g. setUidMode(code, uid, mode) — code comes first).
+     */
+    private static Integer secondIntArg(Object[] args) {
+        boolean sawFirst = false;
+        for (Object arg : args) {
+            if (!(arg instanceof Integer)) continue;
+            if (!sawFirst) {
+                sawFirst = true;
+                continue;
+            }
+            return (Integer) arg;
         }
         return null;
     }
