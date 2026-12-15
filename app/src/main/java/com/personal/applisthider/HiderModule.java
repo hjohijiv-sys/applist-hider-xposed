@@ -72,6 +72,11 @@ public class HiderModule implements IXposedHookLoadPackage {
     public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lpparam) {
         if (!"android".equals(lpparam.packageName)) return;
 
+        // First boot with the module active: create the dir/file if they
+        // don't exist yet, so there's something for HiddenListStore to read
+        // and for HiddenListWatcher to watch without a manual mkdir/touch.
+        HiddenListStore.ensureFileExists("system_server");
+
         HiddenListStore.reload("system_server");
         XposedBridge.log(TAG + " loaded; " + HiddenListStore.live.size()
                 + " package(s) in hidden list");
