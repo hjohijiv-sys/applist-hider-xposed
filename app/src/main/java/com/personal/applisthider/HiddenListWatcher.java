@@ -9,6 +9,7 @@ import android.os.HandlerThread;
 
 import java.io.File;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Set;
 
 import de.robv.android.xposed.XposedBridge;
@@ -54,7 +55,6 @@ final class HiddenListWatcher {
     private static final String ACTION_PACKAGE_REMOVED_INTERNAL =
             "android.intent.action.PACKAGE_REMOVED_INTERNAL";
 
-    private static final int USER_SYSTEM = 0;
 
     private static FileObserver observer;
     private static Handler handler;
@@ -132,20 +132,53 @@ final class HiddenListWatcher {
         return (Context) XposedHelpers.callMethod(activityThread, "getSystemContext");
     }
 
-    /** Best effort: receivers such as JobScheduler skip the intent when uid is -1. */
-    private static void putPackageUid(Context context, Intent intent, String packageName) {
-        try {
-            Object uid = XposedHelpers.callMethod(
-                    context.getPackageManager(), "getPackageUid", packageName, 0);
-            if (uid instanceof Integer) {
-                intent.putExtra("android.intent.extra.UID", (Integer) uid);
+    /**
+     * Returns IDs of every existing user in which this package is installed.
+     * This runs in system_server, so the hidden package remains queryable even
+     * while AppList Hider filters it from ordinary callers.
+     */
+    private static List<Integer> installedUserIds(Context context, String packageName)
+            throws Throwable {
+        Object userManager = context.getSystemService(Context.USER_SERVICE);
+        Object users = XposedHelpers.callMethod(userManager, "getUsers");
+        if (!(users instanceof List)) {
+            throw new IllegalStateException("UserManager.getUsers() returned "
+                    + (users == null ? "null" : users.getClass().getName()));
+        }
+
+        List<Integer> installed = new java.util.ArrayList<>();
+        for (Object userInfo : (List<?>) users) {
+            int userId = XposedHelpers.getIntField(userInfo, "id");
+            try {
+                Object uid = XposedHelpers.callMethod(context.getPackageManager(),
+                        "getPackageUidAsUser", packageName, 0, userId);
+                if (uid instanceof Integer && (Integer) uid >= 0) {
+                    installed.add(userId);
+                }
+            } catch (Throwable notInstalledForThisUser) {
+                // NameNotFoundException means the package is not installed for this user.
             }
-        } catch (Throwable ignored) { }
+        }
+        return installed;
     }
 
-    private static void sendToSystemUser(Context context, Intent intent) throws Throwable {
+    /** Attach the UID belonging to the specific recipient user. */
+    private static boolean putPackageUid(Context context, Intent intent,
+                                         String packageName, int userId) {
+        try {
+            Object uid = XposedHelpers.callMethod(context.getPackageManager(),
+                    "getPackageUidAsUser", packageName, 0, userId);
+            if (uid instanceof Integer && (Integer) uid >= 0) {
+                intent.putExtra("android.intent.extra.UID", (Integer) uid);
+                return true;
+            }
+        } catch (Throwable ignored) { }
+        return false;
+    }
+
+    private static void sendToUser(Context context, Intent intent, int userId) throws Throwable {
         Object userHandle = XposedHelpers.callStaticMethod(
-                Class.forName("android.os.UserHandle"), "of", USER_SYSTEM);
+                Class.forName("android.os.UserHandle"), "of", userId);
         XposedHelpers.callMethod(context, "sendBroadcastAsUser", intent, userHandle);
     }
 
@@ -167,18 +200,21 @@ final class HiddenListWatcher {
     private static void notifyPackageChanged(String packageName) {
         try {
             Context context = systemContext();
+            List<Integer> userIds = installedUserIds(context, packageName);
+            for (int userId : userIds) {
+                Intent intent = new Intent(Intent.ACTION_PACKAGE_CHANGED);
+                intent.setData(Uri.fromParts("package", packageName, null));
+                intent.putExtra("android.intent.extra.changed_component_name_list",
+                        new String[]{packageName});
+                intent.putExtra("android.intent.extra.DONT_KILL_APP", true);
+                intent.putExtra("android.intent.extra.user_handle", userId);
+                intent.addFlags(FLAG_RECEIVER_INCLUDE_BACKGROUND);
+                if (!putPackageUid(context, intent, packageName, userId)) continue;
 
-            Intent intent = new Intent(Intent.ACTION_PACKAGE_CHANGED);
-            intent.setData(Uri.fromParts("package", packageName, null));
-            intent.putExtra("android.intent.extra.changed_component_name_list",
-                    new String[]{packageName});
-            intent.putExtra("android.intent.extra.DONT_KILL_APP", true);
-            intent.putExtra("android.intent.extra.user_handle", USER_SYSTEM);
-            intent.addFlags(FLAG_RECEIVER_INCLUDE_BACKGROUND);
-            putPackageUid(context, intent, packageName);
-
-            sendToSystemUser(context, intent);
-            XposedBridge.log(TAG + " broadcast ACTION_PACKAGE_CHANGED for " + packageName);
+                sendToUser(context, intent, userId);
+                XposedBridge.log(TAG + " broadcast ACTION_PACKAGE_CHANGED for "
+                        + packageName + " user=" + userId);
+            }
         } catch (Throwable t) {
             XposedBridge.log(TAG + " broadcast error for " + packageName + ": " + t);
         }
@@ -198,16 +234,19 @@ final class HiddenListWatcher {
     private static void notifyLaunchersPackageGone(String packageName) {
         try {
             Context context = systemContext();
+            List<Integer> userIds = installedUserIds(context, packageName);
+            for (int userId : userIds) {
+                Intent intent = new Intent(ACTION_PACKAGE_REMOVED_INTERNAL);
+                intent.setData(Uri.fromParts("package", packageName, null));
+                intent.putExtra("android.intent.extra.user_handle", userId);
+                intent.putExtra("android.intent.extra.REPLACING", false);
+                intent.addFlags(FLAG_RECEIVER_INCLUDE_BACKGROUND);
+                if (!putPackageUid(context, intent, packageName, userId)) continue;
 
-            Intent intent = new Intent(ACTION_PACKAGE_REMOVED_INTERNAL);
-            intent.setData(Uri.fromParts("package", packageName, null));
-            intent.putExtra("android.intent.extra.user_handle", USER_SYSTEM);
-            intent.putExtra("android.intent.extra.REPLACING", false);
-            intent.addFlags(FLAG_RECEIVER_INCLUDE_BACKGROUND);
-            putPackageUid(context, intent, packageName);
-
-            sendToSystemUser(context, intent);
-            XposedBridge.log(TAG + " broadcast PACKAGE_REMOVED_INTERNAL for " + packageName);
+                sendToUser(context, intent, userId);
+                XposedBridge.log(TAG + " broadcast PACKAGE_REMOVED_INTERNAL for "
+                        + packageName + " user=" + userId);
+            }
         } catch (Throwable t) {
             XposedBridge.log(TAG + " launcher notify error for " + packageName + ": " + t);
         }
