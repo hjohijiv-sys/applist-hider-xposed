@@ -20,9 +20,9 @@ import android.util.Log;
  * MainActivity roda como um app comum, sem permissão pra acessar esse caminho
  * — nesse caso cai no fallback via `su` (o device é rooted).
  *
- * `live` é a cópia atual em memória, trocada inteira (nunca mutada) por
- * reload(). Os hooks em system_server consultam `live` a cada chamada (via
- * HiderModule.LiveHiddenSet), então uma troca aqui se reflete sem reboot.
+ * `live` é a última cópia lida com sucesso. Uma falha de leitura nunca a
+ * substitui por uma lista vazia: somente uma leitura bem-sucedida, inclusive
+ * quando o arquivo está intencionalmente vazio, atualiza o estado ativo.
  * HiddenListWatcher chama reload() quando o arquivo muda.
  */
 public final class HiddenListStore {
@@ -33,13 +33,34 @@ public final class HiddenListStore {
 
     private HiddenListStore() {}
 
+    private static final class LoadResult {
+        final Set<String> packages;
+        final boolean success;
+
+        LoadResult(Set<String> packages, boolean success) {
+            this.packages = packages;
+            this.success = success;
+        }
+    }
+
     public static Set<String> load() {
         return load("Activity");
     }
 
-    /** Re-reads the file and replaces `live` with the new contents. */
+    /**
+     * Re-reads the file. The active list changes only after a successful read.
+     * A successfully read empty file is valid and intentionally clears the list.
+     */
     public static void reload(String caller) {
-        live = load(caller);
+        LoadResult result = readList(caller);
+        if (result.success) {
+            live = result.packages;
+            log(caller, "active hidden list updated: packages=" + live.size());
+        } else {
+            Log.e("AppListHider", "[" + caller
+                    + "] keeping previous active hidden list after read failure: packages="
+                    + live.size());
+        }
     }
 
     /**
@@ -79,8 +100,8 @@ public final class HiddenListStore {
 
             if (!file.exists()) {
                 try (FileWriter writer = new FileWriter(file)) {
-                    writer.write("# applist-hider hidden package list\n"
-                            + "# one package name per line; lines starting with # are ignored\n");
+                    writer.write("# applist-hider hidden package list\\n"
+                            + "# one package name per line; lines starting with # are ignored\\n");
                 }
                 chmodOwnerOnly(file, false);
                 log(caller, "created " + file.getAbsolutePath());
@@ -101,8 +122,20 @@ public final class HiddenListStore {
         if (executable) target.setExecutable(true, true);
     }
 
+    /**
+     * Compatibility accessor used by MainActivity. On failure it returns the
+     * last known-good list rather than presenting a transient failure as empty.
+     */
     public static Set<String> load(String caller) {
-        Set<String> result = new HashSet<>();
+        LoadResult result = readList(caller);
+        return result.success ? result.packages : live;
+    }
+
+    /**
+     * Returns success=false on every I/O or command failure. A non-null empty
+     * set is therefore distinguishable from a failed read.
+     */
+    private static LoadResult readList(String caller) {
         File file = new File(LIST_PATH);
 
         boolean exists = file.exists();
@@ -118,6 +151,7 @@ public final class HiddenListStore {
 
         if (canRead) {
             try {
+                Set<String> result = new HashSet<>();
                 int lineCount = 0;
                 try (BufferedReader reader = new BufferedReader(new FileReader(file))) {
                     String line;
@@ -130,22 +164,27 @@ public final class HiddenListStore {
                 }
                 log(caller, "list read successfully: lines=" + lineCount
                         + ", packages=" + result.size());
-                return result;
+                return new LoadResult(result, true);
             } catch (Throwable error) {
-                Log.e("AppListHider", "[" + caller + "] list read failed: "
+                Log.e("AppListHider", "[" + caller + "] direct list read failed: "
                         + error.getClass().getName() + ": "
                         + String.valueOf(error.getMessage()), error);
-                return result;
+                // Try the privileged fallback before declaring the read failed.
             }
         }
 
         // Sem permissão direta (processo sem privilégio, ex.: a Activity) —
-        // tenta ler via su, já que o device é rooted.
+        // tenta ler via su. Exit code diferente de zero significa falha, não
+        // uma lista vazia válida.
         try {
-            Process p = Runtime.getRuntime().exec(new String[]{"su", "-c", "cat " + LIST_PATH});
+            Process process = new ProcessBuilder("su", "-c", "cat " + LIST_PATH)
+                    .redirectErrorStream(true)
+                    .start();
+
+            Set<String> result = new HashSet<>();
             int lineCount = 0;
             try (BufferedReader reader = new BufferedReader(
-                    new InputStreamReader(p.getInputStream()))) {
+                    new InputStreamReader(process.getInputStream()))) {
                 String line;
                 while ((line = reader.readLine()) != null) {
                     lineCount++;
@@ -154,16 +193,23 @@ public final class HiddenListStore {
                     result.add(line);
                 }
             }
-            p.waitFor();
-            log(caller, "list read via su: lines=" + lineCount
+
+            int exitCode = process.waitFor();
+            if (exitCode != 0) {
+                Log.e("AppListHider", "[" + caller
+                        + "] su list read failed with exit code " + exitCode);
+                return new LoadResult(Collections.<String>emptySet(), false);
+            }
+
+            log(caller, "list read via su successfully: lines=" + lineCount
                     + ", packages=" + result.size());
+            return new LoadResult(result, true);
         } catch (Throwable error) {
             Log.e("AppListHider", "[" + caller + "] su read failed: "
                     + error.getClass().getName() + ": "
                     + String.valueOf(error.getMessage()), error);
+            return new LoadResult(Collections.<String>emptySet(), false);
         }
-
-        return result;
     }
 
     private static void log(String caller, String message) {
