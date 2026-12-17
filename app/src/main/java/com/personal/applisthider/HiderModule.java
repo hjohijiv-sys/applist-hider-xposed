@@ -984,8 +984,8 @@ public class HiderModule implements IXposedHookLoadPackage {
 
     // ---------------------------------------------------------------------
     // Remaining "stop" vectors not covered by forceStopPackage/
-    // killBackgroundProcesses: killUid(int, int, String) kills every process
-    // of a uid directly (no forceStop bookkeeping to skip), and
+    // killBackgroundProcesses: killUid and killUidForPermissionChange both
+    // kill every process of a uid directly (no forceStop bookkeeping to skip), and
     // killPackageDependents(String, int) tears down whatever declared the
     // hidden package as an android:sharedUserId/dependent. Both only exposed
     // on ActivityManagerService in AOSP. Policy matches the existing
@@ -1004,7 +1004,8 @@ public class HiderModule implements IXposedHookLoadPackage {
 
             for (Method method : cls.getDeclaredMethods()) {
                 String name = method.getName();
-                boolean isKillUid = "killUid".equals(name);
+                boolean isKillUid = "killUid".equals(name)
+                        || "killUidForPermissionChange".equals(name);
                 boolean isKillDependents = "killPackageDependents".equals(name);
                 if (!isKillUid && !isKillDependents) continue;
 
