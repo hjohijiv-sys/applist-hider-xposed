@@ -192,8 +192,9 @@ final class HiddenListWatcher {
      *  - user handle missing / UserHandle.ALL: com.android.phone's
      *    SmsPackageMonitor called replacePreferredActivity as user -1 and
      *    crashed.
-     * So the intent goes to one concrete user (0) with the changed-components
-     * list, DONT_KILL_APP, the user handle and the package uid. Extra keys are
+     * So each intent goes to one concrete user where the package is installed,
+     * with the changed-components list, DONT_KILL_APP, that user's handle and
+     * that user's package uid. Extra keys are
      * string literals because the matching Intent constants are hidden from
      * the public SDK.
      */
@@ -221,11 +222,11 @@ final class HiddenListWatcher {
     }
 
     /**
-     * Makes LauncherAppsService call onPackageRemoved on every registered
-     * launcher, so the app drops out of the launcher right away. No
-     * EXTRA_VISIBILITY_ALLOW_LIST is set, which LauncherAppsService treats as
-     * "every listener may be told". REPLACING is explicitly false (when true,
-     * the service skips onPackageRemoved and treats it as an update).
+     * Makes LauncherAppsService call onPackageRemoved for each user in which
+     * the package is installed. No EXTRA_VISIBILITY_ALLOW_LIST is set, which
+     * LauncherAppsService treats as "every listener may be told" for that
+     * user. REPLACING is explicitly false (when true, the service skips
+     * onPackageRemoved and treats it as an update).
      *
      * Side effect worth knowing: launchers handle onPackageRemoved like an
      * uninstall, so a home-screen shortcut to this app is deleted and does not
