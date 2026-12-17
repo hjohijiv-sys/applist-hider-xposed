@@ -277,6 +277,9 @@ public class HiderModule implements IXposedHookLoadPackage {
      */
     private static boolean isCallerExemptByUid(Integer targetUid, int callingUid) {
         if (callingUid == 0) return true; // root sees/can do everything
+        // Diagnostic-only: let shell (uid 2000) resolve hidden packages so
+        // the dedicated destructive-operation hooks can be tested directly.
+        if (callingUid == 2000 && isVisibilityDiagnosticBypassEnabled()) return true;
 
         int callingAppId = callingUid % PER_USER_RANGE;
         int callingPid = Binder.getCallingPid();
@@ -301,6 +304,17 @@ public class HiderModule implements IXposedHookLoadPackage {
         // Compare full UIDs so identical appIds in different users
         // cannot grant each other the self-visibility exemption.
         return targetUid != null && targetUid == callingUid;
+    }
+
+    private static boolean isVisibilityDiagnosticBypassEnabled() {
+        try {
+            Class<?> systemProperties = Class.forName("android.os.SystemProperties");
+            Object enabled = XposedHelpers.callStaticMethod(systemProperties, "getBoolean",
+                    "persist.sys.applisthider.test_visibility_bypass", false);
+            return Boolean.TRUE.equals(enabled);
+        } catch (Throwable ignored) {
+            return false;
+        }
     }
 
     private static Integer extractUid(Object obj) {
@@ -1518,17 +1532,10 @@ public class HiderModule implements IXposedHookLoadPackage {
     }
 
     // ---------------------------------------------------------------------
-    // Disable / suspend / hide-from-PM. Each of these can take the hidden
-    // app out of commission (component/app disabled, suspended, or marked
-    // "hidden" at the PackageSetting level — distinct from this module's own
-    // visibility filtering) without going through uninstall, clear, or
-    // forceStop. All four take the package name (or a ComponentName that
-    // carries one) as their first meaningful argument; "only root" applies
-    // the same as the other destructive hooks.
-    //
-    // setPackagesSuspended takes a String[] of package names — any hidden
-    // package found inside it is enough to block the whole call (AOSP
-    // treats the array as one all-or-nothing operation per caller anyway).
+    // Disable / suspend / hide-from-PM. Android 12 on the target device
+    // exposes setPackagesSuspendedAsUser(String[], ..., int), not the
+    // setPackagesSuspended name used by earlier code. The String[] result
+    // lists packages that failed; when skipping the call, return all names.
     // ---------------------------------------------------------------------
 
     private void hookEnableSuspendHidden(XC_LoadPackage.LoadPackageParam lpparam,
@@ -1537,12 +1544,17 @@ public class HiderModule implements IXposedHookLoadPackage {
             Class<?> cls = XposedHelpers.findClass(
                     "com.android.server.pm.PackageManagerService", lpparam.classLoader);
             int count = 0;
+            int suspendCount = 0;
 
             for (Method method : cls.getDeclaredMethods()) {
                 String name = method.getName();
                 boolean isAppEnabled = "setApplicationEnabledSetting".equals(name);
                 boolean isComponentEnabled = "setComponentEnabledSetting".equals(name);
-                boolean isSuspended = "setPackagesSuspended".equals(name);
+                boolean isSuspended = ("setPackagesSuspendedAsUser".equals(name)
+                        || "setPackagesSuspended".equals(name))
+                        && method.getReturnType() == String[].class
+                        && method.getParameterTypes().length > 0
+                        && method.getParameterTypes()[0] == String[].class;
                 boolean isHiddenSetting = "setApplicationHiddenSettingAsUser".equals(name);
                 if (!isAppEnabled && !isComponentEnabled && !isSuspended && !isHiddenSetting) {
                     continue;
@@ -1556,9 +1568,9 @@ public class HiderModule implements IXposedHookLoadPackage {
 
                             String hit = null;
                             if (isSuspended) {
-                                for (Object arg : param.args) {
-                                    if (!(arg instanceof String[])) continue;
-                                    for (String pkg : (String[]) arg) {
+                                String[] packages = (String[]) param.args[0];
+                                if (packages != null) {
+                                    for (String pkg : packages) {
                                         if (pkg != null && hidden.contains(pkg)) {
                                             hit = pkg;
                                             break;
@@ -1585,10 +1597,7 @@ public class HiderModule implements IXposedHookLoadPackage {
                             XposedBridge.log(TAG + " blocked " + name + " on " + hit
                                     + " from uid=" + Binder.getCallingUid());
                             if (isSuspended) {
-                                // String[] failedPackages return type: nothing failed to
-                                // "unsuspend" since nothing was done, but report the hit
-                                // as failed so the caller doesn't believe it succeeded.
-                                param.setResult(new String[]{hit});
+                                param.setResult(((String[]) param.args[0]).clone());
                             } else {
                                 param.setResult(null);
                             }
@@ -1598,12 +1607,13 @@ public class HiderModule implements IXposedHookLoadPackage {
                     }
                 });
                 count++;
+                if (isSuspended) suspendCount++;
             }
-            XposedBridge.log(TAG + " PackageManagerService hooks: enable/suspend/hidden=" + count);
-            if (count == 0) {
-                XposedBridge.log(TAG + " WARNING: setApplicationEnabledSetting/"
-                        + "setComponentEnabledSetting/setPackagesSuspended/"
-                        + "setApplicationHiddenSettingAsUser not found on this build");
+            XposedBridge.log(TAG + " PackageManagerService hooks: enable/suspend/hidden="
+                    + count + " (suspend=" + suspendCount + ")");
+            if (suspendCount == 0) {
+                XposedBridge.log(TAG + " WARNING: setPackagesSuspendedAsUser/"
+                        + "setPackagesSuspended(String[]) not found on this build");
             }
         } catch (Throwable t) {
             XposedBridge.log(TAG + " failed to hook enable/suspend/hidden setters: " + t);
