@@ -59,7 +59,7 @@ public class HiderModule implements IXposedHookLoadPackage {
     private static volatile Context systemContext;
 
     /** Active only while a non-root killUid request is removing processes. */
-    private static final ThreadLocal<Boolean> inSharedUidKill = new ThreadLocal<>();
+    private static final ThreadLocal<Integer> inSharedUidKill = new ThreadLocal<>();
 
     /**
      * Set view that always reads HiddenListStore.live at call time, instead
@@ -1037,7 +1037,9 @@ public class HiderModule implements IXposedHookLoadPackage {
                                     return;
                                 }
 
-                                inSharedUidKill.set(Boolean.TRUE);
+                                Integer previousDepth = inSharedUidKill.get();
+                                param.setObjectExtra("applisthider.previousKillDepth", previousDepth);
+                                inSharedUidKill.set(previousDepth == null ? 1 : previousDepth + 1);
                                 param.setObjectExtra("applisthider.sharedUidKill", Boolean.TRUE);
                                 XposedBridge.log(TAG + " applying per-process killUid protection"
                                         + " for uid=" + uid + " from caller="
@@ -1063,7 +1065,10 @@ public class HiderModule implements IXposedHookLoadPackage {
                         if (isKillUid
                                 && Boolean.TRUE.equals(param.getObjectExtra(
                                         "applisthider.sharedUidKill"))) {
-                            inSharedUidKill.remove();
+                            Integer previousDepth = (Integer) param.getObjectExtra(
+                                    "applisthider.previousKillDepth");
+                            if (previousDepth == null) inSharedUidKill.remove();
+                            else inSharedUidKill.set(previousDepth);
                         }
                     }
                 });
@@ -1104,10 +1109,10 @@ public class HiderModule implements IXposedHookLoadPackage {
                 XposedBridge.hookMethod(method, new XC_MethodHook() {
                     @Override
                     protected void beforeHookedMethod(MethodHookParam param) {
-                        if (!Boolean.TRUE.equals(inSharedUidKill.get())) return;
+                        if (inSharedUidKill.get() == null) return;
                         try {
                             Object processRecord = param.args[0];
-                            if (!processHostsHiddenPackage(processRecord, hidden)) {
+                            if (!processContainsOnlyHiddenPackages(processRecord, hidden)) {
                                 XposedBridge.log(TAG + " preserved non-hidden process during"
                                         + " shared-UID kill: " + processRecord);
                                 param.setResult(false);
@@ -1132,7 +1137,7 @@ public class HiderModule implements IXposedHookLoadPackage {
                 XposedBridge.hookMethod(method, new XC_MethodHook() {
                     @Override
                     protected void beforeHookedMethod(MethodHookParam param) {
-                        if (!Boolean.TRUE.equals(inSharedUidKill.get())) return;
+                        if (inSharedUidKill.get() == null) return;
                         try {
                             Object appZygote = param.args[0];
                             Object appInfo = XposedHelpers.callMethod(appZygote, "getAppInfo");
@@ -1165,24 +1170,30 @@ public class HiderModule implements IXposedHookLoadPackage {
         }
     }
 
-    private static boolean processHostsHiddenPackage(Object processRecord, Set<String> hidden) {
+    private static boolean processContainsOnlyHiddenPackages(Object processRecord, Set<String> hidden) {
         if (processRecord == null) return false;
         try {
             Object pkgList = XposedHelpers.callMethod(processRecord, "getPkgList");
             if (pkgList instanceof Map) {
+                boolean sawPackage = false;
                 for (Object name : ((Map<?, ?>) pkgList).keySet()) {
-                    if (name instanceof String && hidden.contains(name)) return true;
+                    if (!(name instanceof String)) continue;
+                    sawPackage = true;
+                    if (!hidden.contains(name)) return false;
                 }
-                return false;
+                return sawPackage;
             }
         } catch (Throwable ignored) { }
 
         try {
             Object packages = XposedHelpers.callMethod(processRecord, "getPackageList");
             if (packages instanceof String[]) {
-                for (String name : (String[]) packages) {
-                    if (name != null && hidden.contains(name)) return true;
+                String[] names = (String[]) packages;
+                if (names.length == 0) return false;
+                for (String name : names) {
+                    if (name == null || !hidden.contains(name)) return false;
                 }
+                return true;
             }
         } catch (Throwable ignored) { }
         return false;
