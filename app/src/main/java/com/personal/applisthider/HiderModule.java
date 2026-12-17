@@ -277,14 +277,19 @@ public class HiderModule implements IXposedHookLoadPackage {
         if (callingAppId >= ISOLATED_APP_ID_MIN && callingAppId <= ISOLATED_APP_ID_MAX) {
             Integer ownerUid = resolveIsolatedOwnerUid(callingUid);
             if (ownerUid == null || targetUid == null) return false;
-            return (ownerUid % PER_USER_RANGE) == (targetUid % PER_USER_RANGE);
+            // Both values are full UIDs. Preserve the user component:
+            // an isolated process is exempt only for its owning app in the
+            // same Android user, not merely an app with the same appId.
+            return ownerUid.equals(targetUid);
         }
 
         if (processNameIs(callingPid, SYSTEMUI_PACKAGE)) {
             return true;
         }
 
-        return targetUid != null && (targetUid % PER_USER_RANGE) == callingAppId;
+        // Compare full UIDs so identical appIds in different users
+        // cannot grant each other the self-visibility exemption.
+        return targetUid != null && targetUid == callingUid;
     }
 
     private static Integer extractUid(Object obj) {
@@ -376,7 +381,19 @@ public class HiderModule implements IXposedHookLoadPackage {
                             String name = extractPackageName(param.args[2]);
                             if (name == null || !hidden.contains(name)) return;
 
-                            Integer targetUid = extractUid(param.args[2]);
+                            // PackageSetting.getAppId() is user-independent.
+                            // AppsFilter supplies the target userId as arg[3],
+                            // so rebuild the target's full UID before comparing.
+                            Integer targetAppId = extractUid(param.args[2]);
+                            Integer targetUid = null;
+                            if (targetAppId != null && param.args.length > 3
+                                    && param.args[3] instanceof Integer) {
+                                int targetUserId = (Integer) param.args[3];
+                                if (targetUserId >= 0 && targetAppId >= 0
+                                        && targetAppId < PER_USER_RANGE) {
+                                    targetUid = targetUserId * PER_USER_RANGE + targetAppId;
+                                }
+                            }
                             if (targetUid == null && loggedNullAppsFilterUid.compareAndSet(false, true)) {
                                 XposedBridge.log(TAG + " AppsFilter: extractUid returned null for "
                                         + name + " (PackageSetting class="
