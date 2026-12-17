@@ -1332,12 +1332,18 @@ public class HiderModule implements IXposedHookLoadPackage {
                             if (Binder.getCallingUid() == 0) return; // root allowed
                             // Calls made locally by system_server (including permission-policy
                             // synchronization) are trusted; Settings remains an external caller.
-                            if (isSetUidMode && Binder.getCallingPid() == android.os.Process.myPid()) {
+                            if (isSetUidMode
+                                    && Binder.getCallingUid() == android.os.Process.SYSTEM_UID) {
                                 return;
                             }
 
                             String packageName = firstStringArg(param.args);
                             if (packageName == null && isSetUidMode) {
+                                // setUidMode is UID-wide and supplies no package name. If any
+                                // package under that UID is hidden, block the shared change
+                                // rather than guessing which sibling the caller intended.
+                                // This intentionally favors protecting the hidden package;
+                                // a package-specific virtual mode cannot be inferred here.
                                 // setUidMode(int code, int uid, int mode): the uid is
                                 // the SECOND int argument, not the first (that one is
                                 // the op code) — using the first int resolved the
