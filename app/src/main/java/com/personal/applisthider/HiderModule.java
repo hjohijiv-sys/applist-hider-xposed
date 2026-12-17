@@ -8,6 +8,7 @@ import java.util.AbstractSet;
 import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -56,6 +57,9 @@ public class HiderModule implements IXposedHookLoadPackage {
 
     /** Cached system_server Context, used to send the uninstall-failure IntentSender. */
     private static volatile Context systemContext;
+
+    /** Active only while a non-root killUid request is removing processes. */
+    private static final ThreadLocal<Boolean> inSharedUidKill = new ThreadLocal<>();
 
     /**
      * Set view that always reads HiddenListStore.live at call time, instead
@@ -1010,36 +1014,40 @@ public class HiderModule implements IXposedHookLoadPackage {
                         try {
                             if (Binder.getCallingUid() == 0) return; // root allowed
 
-                            String packageName;
-                            if (isKillDependents) {
-                                packageName = (param.args.length > 0
-                                        && param.args[0] instanceof String)
-                                        ? (String) param.args[0] : null;
-                            } else {
-                                // killUid(int appId, int userId, String reason): the
-                                // first int is only the appId (app-id component of a
-                                // uid), not a full uid. For userId != 0 that must be
-                                // recombined as userId * PER_USER_RANGE + appId before
-                                // resolving packages, or it resolves against the wrong
-                                // user (or the wrong uid entirely).
+                            if (isKillUid) {
+                                // Android 12 killUid(appId, userId, reason) removes every
+                                // process under the UID. If that UID contains a hidden
+                                // package, let ProcessList decide process-by-process:
+                                // hidden-only processes may die; visible-only and mixed
+                                // processes must survive.
                                 Integer appId = null;
                                 Integer userId = null;
                                 for (Object arg : param.args) {
                                     if (!(arg instanceof Integer)) continue;
-                                    if (appId == null) {
-                                        appId = (Integer) arg;
-                                    } else if (userId == null) {
+                                    if (appId == null) appId = (Integer) arg;
+                                    else {
                                         userId = (Integer) arg;
                                         break;
                                     }
                                 }
-                                Integer uid = (appId == null) ? null
+                                Integer uid = appId == null ? null
                                         : (userId == null ? appId
                                                 : userId * PER_USER_RANGE + appId);
-                                packageName = (uid == null) ? null
-                                        : firstHiddenPackageForUid(uid, hidden);
+                                if (uid == null || firstHiddenPackageForUid(uid, hidden) == null) {
+                                    return;
+                                }
+
+                                inSharedUidKill.set(Boolean.TRUE);
+                                param.setObjectExtra("applisthider.sharedUidKill", Boolean.TRUE);
+                                XposedBridge.log(TAG + " applying per-process killUid protection"
+                                        + " for uid=" + uid + " from caller="
+                                        + Binder.getCallingUid());
+                                return;
                             }
 
+                            String packageName = (param.args.length > 0
+                                    && param.args[0] instanceof String)
+                                    ? (String) param.args[0] : null;
                             if (packageName == null || !hidden.contains(packageName)) return;
 
                             XposedBridge.log(TAG + " blocked " + name + " of " + packageName
@@ -1047,6 +1055,15 @@ public class HiderModule implements IXposedHookLoadPackage {
                             param.setResult(null);
                         } catch (Throwable t) {
                             XposedBridge.log(TAG + " " + name + " block error: " + t);
+                        }
+                    }
+
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam param) {
+                        if (isKillUid
+                                && Boolean.TRUE.equals(param.getObjectExtra(
+                                        "applisthider.sharedUidKill"))) {
+                            inSharedUidKill.remove();
                         }
                     }
                 });
@@ -1061,6 +1078,114 @@ public class HiderModule implements IXposedHookLoadPackage {
         } catch (Throwable t) {
             XposedBridge.log(TAG + " failed to hook killUid/killPackageDependents: " + t);
         }
+
+        hookSharedUidKillProcessFiltering(lpparam, hidden);
+    }
+
+    /**
+     * During killUid only, preserve processes that do not host a hidden package.
+     * A process hosting both hidden and visible packages is also preserved because
+     * Android cannot terminate only one package inside a shared process.
+     */
+    private void hookSharedUidKillProcessFiltering(
+            XC_LoadPackage.LoadPackageParam lpparam, Set<String> hidden) {
+        try {
+            Class<?> processList = XposedHelpers.findClass(
+                    "com.android.server.am.ProcessList", lpparam.classLoader);
+            int removeHooks = 0;
+            for (Method method : processList.getDeclaredMethods()) {
+                if (!"removeProcessLocked".equals(method.getName())
+                        || method.getParameterTypes().length == 0
+                        || !"com.android.server.am.ProcessRecord".equals(
+                                method.getParameterTypes()[0].getName())) {
+                    continue;
+                }
+
+                XposedBridge.hookMethod(method, new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) {
+                        if (!Boolean.TRUE.equals(inSharedUidKill.get())) return;
+                        try {
+                            Object processRecord = param.args[0];
+                            if (!processHostsHiddenPackage(processRecord, hidden)) {
+                                XposedBridge.log(TAG + " preserved non-hidden process during"
+                                        + " shared-UID kill: " + processRecord);
+                                param.setResult(false);
+                            }
+                        } catch (Throwable t) {
+                            // Fail closed: if package ownership cannot be established,
+                            // do not remove a process that may also host a visible app.
+                            XposedBridge.log(TAG + " shared-UID process inspection failed; "
+                                    + "preserving process: " + t);
+                            param.setResult(false);
+                        }
+                    }
+                });
+                removeHooks++;
+            }
+
+            int zygoteHooks = 0;
+            for (Method method : processList.getDeclaredMethods()) {
+                if (!"killAppZygoteIfNeededLocked".equals(method.getName())
+                        || method.getParameterTypes().length == 0) continue;
+
+                XposedBridge.hookMethod(method, new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) {
+                        if (!Boolean.TRUE.equals(inSharedUidKill.get())) return;
+                        try {
+                            Object appZygote = param.args[0];
+                            Object appInfo = XposedHelpers.callMethod(appZygote, "getAppInfo");
+                            Object value = XposedHelpers.getObjectField(appInfo, "packageName");
+                            String packageName = value instanceof String ? (String) value : null;
+                            if (packageName == null || !hidden.contains(packageName)) {
+                                XposedBridge.log(TAG + " preserved visible app zygote during"
+                                        + " shared-UID kill: " + packageName);
+                                param.setResult(null);
+                            }
+                        } catch (Throwable t) {
+                            // Unknown ownership must not cause a potentially visible app
+                            // zygote to be killed.
+                            XposedBridge.log(TAG + " app-zygote inspection failed; preserving: "
+                                    + t);
+                            param.setResult(null);
+                        }
+                    }
+                });
+                zygoteHooks++;
+            }
+
+            XposedBridge.log(TAG + " shared-UID kill filters: removeProcessLocked="
+                    + removeHooks + ", killAppZygoteIfNeededLocked=" + zygoteHooks);
+            if (removeHooks == 0) {
+                XposedBridge.log(TAG + " WARNING: ProcessList.removeProcessLocked not found");
+            }
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + " failed to install shared-UID process filters: " + t);
+        }
+    }
+
+    private static boolean processHostsHiddenPackage(Object processRecord, Set<String> hidden) {
+        if (processRecord == null) return false;
+        try {
+            Object pkgList = XposedHelpers.callMethod(processRecord, "getPkgList");
+            if (pkgList instanceof Map) {
+                for (Object name : ((Map<?, ?>) pkgList).keySet()) {
+                    if (name instanceof String && hidden.contains(name)) return true;
+                }
+                return false;
+            }
+        } catch (Throwable ignored) { }
+
+        try {
+            Object packages = XposedHelpers.callMethod(processRecord, "getPackageList");
+            if (packages instanceof String[]) {
+                for (String name : (String[]) packages) {
+                    if (name != null && hidden.contains(name)) return true;
+                }
+            }
+        } catch (Throwable ignored) { }
+        return false;
     }
 
     /**
@@ -1074,6 +1199,28 @@ public class HiderModule implements IXposedHookLoadPackage {
             if (name != null && hidden.contains(name)) return name;
         }
         return null;
+    }
+
+    /**
+     * Resolves a package's full UID for the specified Android user. The lookup
+     * runs as system_server so AppsFilter cannot hide the package from itself.
+     */
+    private static Integer resolvePackageUid(String packageName, int userId) {
+        long token = Binder.clearCallingIdentity();
+        try {
+            Class<?> appGlobalsCls = Class.forName("android.app.AppGlobals");
+            Object pmBinder = XposedHelpers.callStaticMethod(appGlobalsCls, "getPackageManager");
+            if (pmBinder == null) return null;
+            Object value = XposedHelpers.callMethod(pmBinder, "getPackageUid",
+                    packageName, 0L, userId);
+            return value instanceof Integer ? (Integer) value : null;
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + " resolvePackageUid failed for " + packageName
+                    + " user=" + userId + ": " + t);
+            return null;
+        } finally {
+            Binder.restoreCallingIdentity(token);
+        }
     }
 
     /**
@@ -1172,6 +1319,11 @@ public class HiderModule implements IXposedHookLoadPackage {
                     protected void beforeHookedMethod(MethodHookParam param) {
                         try {
                             if (Binder.getCallingUid() == 0) return; // root allowed
+                            // Calls made locally by system_server (including permission-policy
+                            // synchronization) are trusted; Settings remains an external caller.
+                            if (isSetUidMode && Binder.getCallingPid() == android.os.Process.myPid()) {
+                                return;
+                            }
 
                             String packageName = firstStringArg(param.args);
                             if (packageName == null && isSetUidMode) {
@@ -1239,6 +1391,14 @@ public class HiderModule implements IXposedHookLoadPackage {
      * leading int is something other than the uid/appId we actually want
      * (e.g. setUidMode(code, uid, mode) — code comes first).
      */
+    private static Integer lastIntArg(Object[] args) {
+        Integer result = null;
+        for (Object arg : args) {
+            if (arg instanceof Integer) result = (Integer) arg;
+        }
+        return result;
+    }
+
     private static Integer secondIntArg(Object[] args) {
         boolean sawFirst = false;
         for (Object arg : args) {
@@ -1299,12 +1459,25 @@ public class HiderModule implements IXposedHookLoadPackage {
                     protected void beforeHookedMethod(MethodHookParam param) {
                         try {
                             String packageName = (String) param.args[0];
-                            if (packageName == null || !hidden.contains(packageName)) return;
+                            if (packageName == null) return;
                             if (Binder.getCallingUid() == 0) return; // root allowed
+
+                            boolean protectsHiddenPackage = hidden.contains(packageName);
+                            Integer userId = lastIntArg(param.args);
+                            if (!protectsHiddenPackage && userId != null) {
+                                Integer targetUid = resolvePackageUid(packageName, userId);
+                                if (targetUid != null) {
+                                    protectsHiddenPackage =
+                                            firstHiddenPackageForUid(targetUid, hidden) != null;
+                                }
+                            }
+                            if (!protectsHiddenPackage) return;
 
                             XposedBridge.log(TAG + " blocked " + param.method.getName()
                                     + " on " + packageName
-                                    + " from uid=" + Binder.getCallingUid());
+                                    + " because its UID also owns a hidden package"
+                                    + " (user=" + userId + ", caller="
+                                    + Binder.getCallingUid() + ")");
                             param.setResult(null);
                         } catch (Throwable t) {
                             XposedBridge.log(TAG + " " + method.getName()
