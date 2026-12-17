@@ -8,6 +8,8 @@ import java.io.InputStreamReader;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.Set;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 
 import android.util.Log;
 
@@ -176,35 +178,90 @@ public final class HiddenListStore {
         // Sem permissão direta (processo sem privilégio, ex.: a Activity) —
         // tenta ler via su. Exit code diferente de zero significa falha, não
         // uma lista vazia válida.
+        Process process = null;
         try {
-            Process process = new ProcessBuilder("su", "-c", "cat " + LIST_PATH)
+            process = new ProcessBuilder("su", "-c", "cat " + LIST_PATH)
                     .redirectErrorStream(true)
                     .start();
 
-            Set<String> result = new HashSet<>();
-            int lineCount = 0;
-            try (BufferedReader reader = new BufferedReader(
-                    new InputStreamReader(process.getInputStream()))) {
-                String line;
-                while ((line = reader.readLine()) != null) {
-                    lineCount++;
-                    line = line.trim();
-                    if (line.isEmpty() || line.startsWith("#")) continue;
-                    result.add(line);
+            final Process readerProcess = process;
+            final Set<String> result = Collections.synchronizedSet(new HashSet<String>());
+            final AtomicReference<Throwable> readError = new AtomicReference<>();
+            final int[] lineCount = {0};
+
+            // Drain the pipe independently so waitFor(timeout) can enforce a
+            // deadline even if su stalls before closing stdout.
+            Thread readerThread = new Thread(() -> {
+                try (BufferedReader reader = new BufferedReader(
+                        new InputStreamReader(readerProcess.getInputStream()))) {
+                    String line;
+                    while ((line = reader.readLine()) != null) {
+                        lineCount[0]++;
+                        line = line.trim();
+                        if (line.isEmpty() || line.startsWith("#")) continue;
+                        result.add(line);
+                    }
+                } catch (Throwable error) {
+                    readError.set(error);
                 }
+            }, "AppListHider-list-reader");
+            readerThread.setDaemon(true);
+            readerThread.start();
+
+            final long timeoutSeconds = 5;
+            if (!process.waitFor(timeoutSeconds, TimeUnit.SECONDS)) {
+                Log.e("AppListHider", "[" + caller
+                        + "] su list read timed out after " + timeoutSeconds + " seconds");
+                process.destroyForcibly();
+                try {
+                    process.getInputStream().close();
+                    readerThread.join(500);
+                } catch (Throwable ignored) {
+                    // The timeout is already a failed read; keep the last good list.
+                }
+                return new LoadResult(Collections.<String>emptySet(), false);
             }
 
-            int exitCode = process.waitFor();
+            readerThread.join(1000);
+            if (readerThread.isAlive()) {
+                try {
+                    process.getInputStream().close();
+                    readerThread.join(500);
+                } catch (Throwable ignored) {
+                    // Handled as a failed read below.
+                }
+            }
+            if (readerThread.isAlive()) {
+                Log.e("AppListHider", "[" + caller
+                        + "] su output reader did not finish");
+                return new LoadResult(Collections.<String>emptySet(), false);
+            }
+
+            Throwable streamError = readError.get();
+            if (streamError != null) {
+                Log.e("AppListHider", "[" + caller + "] su output read failed: "
+                        + streamError.getClass().getName() + ": "
+                        + String.valueOf(streamError.getMessage()), streamError);
+                return new LoadResult(Collections.<String>emptySet(), false);
+            }
+
+            int exitCode = process.exitValue();
             if (exitCode != 0) {
                 Log.e("AppListHider", "[" + caller
                         + "] su list read failed with exit code " + exitCode);
                 return new LoadResult(Collections.<String>emptySet(), false);
             }
 
-            log(caller, "list read via su successfully: lines=" + lineCount
+            log(caller, "list read via su successfully: lines=" + lineCount[0]
                     + ", packages=" + result.size());
-            return new LoadResult(result, true);
+            return new LoadResult(new HashSet<>(result), true);
+        } catch (InterruptedException error) {
+            Thread.currentThread().interrupt();
+            if (process != null) process.destroyForcibly();
+            Log.e("AppListHider", "[" + caller + "] su read interrupted", error);
+            return new LoadResult(Collections.<String>emptySet(), false);
         } catch (Throwable error) {
+            if (process != null) process.destroyForcibly();
             Log.e("AppListHider", "[" + caller + "] su read failed: "
                     + error.getClass().getName() + ": "
                     + String.valueOf(error.getMessage()), error);
