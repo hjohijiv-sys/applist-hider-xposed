@@ -100,8 +100,8 @@ public final class HiddenListStore {
 
             if (!file.exists()) {
                 try (FileWriter writer = new FileWriter(file)) {
-                    writer.write("# applist-hider hidden package list\\n"
-                            + "# one package name per line; lines starting with # are ignored\\n");
+                    writer.write("# applist-hider hidden package list\n"
+                            + "# one package name per line; lines starting with # are ignored\n");
                 }
                 chmodOwnerOnly(file, false);
                 log(caller, "created " + file.getAbsolutePath());
