@@ -1333,7 +1333,7 @@ public class HiderModule implements IXposedHookLoadPackage {
                             // Calls made locally by system_server (including permission-policy
                             // synchronization) are trusted; Settings remains an external caller.
                             if (isSetUidMode
-                                    && Binder.getCallingUid() == android.os.Process.SYSTEM_UID) {
+                                    && Binder.getCallingPid() == android.os.Process.myPid()) {
                                 return;
                             }
 
