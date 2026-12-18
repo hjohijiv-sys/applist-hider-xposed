@@ -7,6 +7,7 @@ import java.lang.reflect.Method;
 import java.util.AbstractSet;
 import java.util.ArrayList;
 import java.util.Iterator;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -32,6 +33,7 @@ import de.robv.android.xposed.callbacks.XC_LoadPackage;
 public class HiderModule implements IXposedHookLoadPackage {
 
     private static final String TAG = "[AppListHider]";
+    private static final String SUSPEND_HIDDEN_PACKAGES_EXTRA = "applisthider.hiddenSuspendPackages";
 
     /** Android's per-user uid range (UserHandle.PER_USER_RANGE, @hide). */
     private static final int PER_USER_RANGE = 100000;
@@ -1548,21 +1550,46 @@ public class HiderModule implements IXposedHookLoadPackage {
                 XposedBridge.hookMethod(method, new XC_MethodHook() {
                     @Override
                     protected void beforeHookedMethod(MethodHookParam param) {
+                        String[] originalPackages = null;
                         try {
                             if (Binder.getCallingUid() == 0) return; // root allowed
 
-                            String hit = null;
                             if (isSuspended) {
                                 String[] packages = (String[]) param.args[0];
-                                if (packages != null) {
-                                    for (String pkg : packages) {
-                                        if (pkg != null && hidden.contains(pkg)) {
-                                            hit = pkg;
-                                            break;
-                                        }
+                                if (packages == null || packages.length == 0) return;
+
+                                originalPackages = packages.clone();
+                                List<String> hiddenPackages = new ArrayList<>();
+                                List<String> visiblePackages = new ArrayList<>();
+                                for (String pkg : packages) {
+                                    if (pkg != null && hidden.contains(pkg)) {
+                                        hiddenPackages.add(pkg);
+                                    } else {
+                                        visiblePackages.add(pkg);
                                     }
                                 }
-                            } else if (isComponentEnabled) {
+                                if (hiddenPackages.isEmpty()) return;
+
+                                XposedBridge.log(TAG + " blocked suspension change for "
+                                        + hiddenPackages.size() + " hidden package(s) in "
+                                        + name + " from uid=" + Binder.getCallingUid());
+
+                                // If every requested package is hidden, skip the framework call.
+                                if (visiblePackages.isEmpty()) {
+                                    param.setResult(hiddenPackages.toArray(new String[0]));
+                                    return;
+                                }
+
+                                // Let Android process visible packages normally. The hidden
+                                // names are added to the failure result in afterHookedMethod.
+                                param.setObjectExtra(SUSPEND_HIDDEN_PACKAGES_EXTRA,
+                                        hiddenPackages.toArray(new String[0]));
+                                param.args[0] = visiblePackages.toArray(new String[0]);
+                                return;
+                            }
+
+                            String hit = null;
+                            if (isComponentEnabled) {
                                 for (Object arg : param.args) {
                                     if (arg instanceof ComponentName) {
                                         String pkg = ((ComponentName) arg).getPackageName();
@@ -1581,13 +1608,40 @@ public class HiderModule implements IXposedHookLoadPackage {
 
                             XposedBridge.log(TAG + " blocked " + name + " on " + hit
                                     + " from uid=" + Binder.getCallingUid());
-                            if (isSuspended) {
-                                param.setResult(((String[]) param.args[0]).clone());
-                            } else {
-                                param.setResult(null);
-                            }
+                            param.setResult(null);
                         } catch (Throwable t) {
+                            // A failure while splitting a suspension batch must not let a
+                            // hidden package through. Fall back to blocking the whole batch.
+                            if (isSuspended && originalPackages != null) {
+                                param.args[0] = originalPackages;
+                                param.setResult(originalPackages.clone());
+                            }
                             XposedBridge.log(TAG + " " + name + " block error: " + t);
+                        }
+                    }
+
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam param) {
+                        if (!isSuspended || param.hasThrowable()) return;
+                        try {
+                            Object hiddenResult = param.getObjectExtra(
+                                    SUSPEND_HIDDEN_PACKAGES_EXTRA);
+                            if (!(hiddenResult instanceof String[])) return;
+
+                            LinkedHashSet<String> failures = new LinkedHashSet<>();
+                            for (String pkg : (String[]) hiddenResult) {
+                                if (pkg != null) failures.add(pkg);
+                            }
+                            Object frameworkResult = param.getResult();
+                            if (frameworkResult instanceof String[]) {
+                                for (String pkg : (String[]) frameworkResult) {
+                                    if (pkg != null) failures.add(pkg);
+                                }
+                            }
+                            param.setResult(failures.toArray(new String[0]));
+                        } catch (Throwable t) {
+                            XposedBridge.log(TAG + " " + name
+                                    + " suspension result merge error: " + t);
                         }
                     }
                 });
