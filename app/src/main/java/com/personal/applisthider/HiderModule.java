@@ -54,6 +54,38 @@ public class HiderModule implements IXposedHookLoadPackage {
     private static final AtomicBoolean loggedSystemContextError = new AtomicBoolean(false);
     private static final AtomicBoolean loggedUidPackageResolveError = new AtomicBoolean(false);
 
+    private enum LookupStatus { FOUND, NOT_FOUND, QUERY_ERROR }
+
+    private static final class HiddenPackageLookup {
+        final LookupStatus status;
+        final String packageName;
+
+        HiddenPackageLookup(LookupStatus status, String packageName) {
+            this.status = status;
+            this.packageName = packageName;
+        }
+    }
+
+    private static final class PackageNamesLookup {
+        final LookupStatus status;
+        final String[] packageNames;
+
+        PackageNamesLookup(LookupStatus status, String[] packageNames) {
+            this.status = status;
+            this.packageNames = packageNames;
+        }
+    }
+
+    private static final class PackageUidLookup {
+        final LookupStatus status;
+        final Integer uid;
+
+        PackageUidLookup(LookupStatus status, Integer uid) {
+            this.status = status;
+            this.uid = uid;
+        }
+    }
+
     /** Cached local PackageManagerService Binder, used for its isolated-owner map. */
     private static volatile Object packageManagerService;
 
@@ -1050,9 +1082,16 @@ public class HiderModule implements IXposedHookLoadPackage {
                                 Integer uid = appId == null ? null
                                         : (userId == null ? appId
                                                 : userId * PER_USER_RANGE + appId);
-                                if (uid == null || firstHiddenPackageForUid(uid, hidden) == null) {
+                                HiddenPackageLookup lookup = uid == null
+                                        ? new HiddenPackageLookup(LookupStatus.QUERY_ERROR, null)
+                                        : firstHiddenPackageForUid(uid, hidden);
+                                if (lookup.status == LookupStatus.QUERY_ERROR) {
+                                    XposedBridge.log(TAG + " blocked killUid because package "
+                                            + "lookup failed for uid=" + uid);
+                                    param.setResult(null);
                                     return;
                                 }
+                                if (lookup.status == LookupStatus.NOT_FOUND) return;
 
                                 Integer previousDepth = inSharedUidKill.get();
                                 param.setObjectExtra("applisthider.previousKillDepth", previousDepth);
@@ -1217,38 +1256,61 @@ public class HiderModule implements IXposedHookLoadPackage {
     }
 
     /**
-     * Resolves whether `uid` belongs to a hidden package. Returns the first
-     * hidden package name found for that uid, or null.
+     * Resolves whether `uid` belongs to a hidden package. A successful lookup
+     * with no hidden package is NOT_FOUND; an unsuccessful lookup is QUERY_ERROR.
      */
-    private static String firstHiddenPackageForUid(int uid, Set<String> hidden) {
-        String[] names = resolvePackagesForUid(uid);
-        if (names == null) return null;
-        for (String name : names) {
-            if (name != null && hidden.contains(name)) return name;
+    private static HiddenPackageLookup firstHiddenPackageForUid(
+            int uid, Set<String> hidden) {
+        PackageNamesLookup result = resolvePackagesForUid(uid);
+        if (result.status == LookupStatus.QUERY_ERROR) {
+            return new HiddenPackageLookup(LookupStatus.QUERY_ERROR, null);
         }
-        return null;
+        for (String name : result.packageNames) {
+            if (name != null && hidden.contains(name)) {
+                return new HiddenPackageLookup(LookupStatus.FOUND, name);
+            }
+        }
+        return new HiddenPackageLookup(LookupStatus.NOT_FOUND, null);
     }
 
     /**
-     * Resolves a package's full UID for the specified Android user. The lookup
-     * runs as system_server so AppsFilter cannot hide the package from itself.
+     * Resolves a package's full UID for the specified Android user. A genuine
+     * NameNotFoundException is NOT_FOUND; binder/reflection failures are errors.
+     * The lookup runs as system_server so AppsFilter cannot hide the package.
      */
-    private static Integer resolvePackageUid(String packageName, int userId) {
+    private static PackageUidLookup resolvePackageUid(String packageName, int userId) {
         long token = Binder.clearCallingIdentity();
         try {
             Class<?> appGlobalsCls = Class.forName("android.app.AppGlobals");
             Object pmBinder = XposedHelpers.callStaticMethod(appGlobalsCls, "getPackageManager");
-            if (pmBinder == null) return null;
+            if (pmBinder == null) {
+                return new PackageUidLookup(LookupStatus.QUERY_ERROR, null);
+            }
             Object value = XposedHelpers.callMethod(pmBinder, "getPackageUid",
                     packageName, 0L, userId);
-            return value instanceof Integer ? (Integer) value : null;
+            if (!(value instanceof Integer) || ((Integer) value) < 0) {
+                return new PackageUidLookup(LookupStatus.QUERY_ERROR, null);
+            }
+            return new PackageUidLookup(LookupStatus.FOUND, (Integer) value);
         } catch (Throwable t) {
+            if (isPackageNotFoundException(t)) {
+                return new PackageUidLookup(LookupStatus.NOT_FOUND, null);
+            }
             XposedBridge.log(TAG + " resolvePackageUid failed for " + packageName
                     + " user=" + userId + ": " + t);
-            return null;
+            return new PackageUidLookup(LookupStatus.QUERY_ERROR, null);
         } finally {
             Binder.restoreCallingIdentity(token);
         }
+    }
+
+    private static boolean isPackageNotFoundException(Throwable error) {
+        for (Throwable current = error; current != null; current = current.getCause()) {
+            if (current instanceof android.content.pm.PackageManager.NameNotFoundException) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**
@@ -1277,7 +1339,7 @@ public class HiderModule implements IXposedHookLoadPackage {
      * restored in finally so the ongoing hook's real caller identity isn't
      * altered for anything after this returns.
      */
-    private static String[] resolvePackagesForUid(int uid) {
+    private static PackageNamesLookup resolvePackagesForUid(int uid) {
         long token = Binder.clearCallingIdentity();
         try {
             try {
@@ -1285,25 +1347,47 @@ public class HiderModule implements IXposedHookLoadPackage {
                 Object pmBinder = XposedHelpers.callStaticMethod(appGlobalsCls, "getPackageManager");
                 if (pmBinder != null) {
                     Object result = XposedHelpers.callMethod(pmBinder, "getPackagesForUid", uid);
-                    if (result instanceof String[]) return (String[]) result;
+                    if (result instanceof String[]) {
+                        String[] names = (String[]) result;
+                        return new PackageNamesLookup(
+                                names.length == 0 ? LookupStatus.NOT_FOUND : LookupStatus.FOUND,
+                                names);
+                    }
+                    if (result == null) {
+                        return new PackageNamesLookup(LookupStatus.NOT_FOUND, new String[0]);
+                    }
+                    throw new IllegalStateException("getPackagesForUid returned "
+                            + result.getClass().getName() + " instead of String[]");
                 }
-            } catch (Throwable ignored) {
-                // fall through to the Context-based path below
+            } catch (Throwable t) {
+                if (loggedUidPackageResolveError.compareAndSet(false, true)) {
+                    XposedBridge.log(TAG + " resolvePackagesForUid: IPackageManager lookup "
+                            + "failed for uid=" + uid + ": " + t);
+                }
+                // Try the Context-based PackageManager path before declaring an error.
             }
 
             try {
                 Context context = getSystemContext();
                 if (context != null) {
                     android.content.pm.PackageManager pm = context.getPackageManager();
-                    if (pm != null) return pm.getPackagesForUid(uid);
+                    if (pm != null) {
+                        String[] names = pm.getPackagesForUid(uid);
+                        if (names == null || names.length == 0) {
+                            return new PackageNamesLookup(
+                                    LookupStatus.NOT_FOUND, new String[0]);
+                        }
+                        return new PackageNamesLookup(LookupStatus.FOUND, names);
+                    }
                 }
+                throw new IllegalStateException("system Context/PackageManager unavailable");
             } catch (Throwable t) {
                 if (loggedUidPackageResolveError.compareAndSet(false, true)) {
-                    XposedBridge.log(TAG + " resolvePackagesForUid: error resolving uid "
+                    XposedBridge.log(TAG + " resolvePackagesForUid: fallback failed for uid="
                             + uid + ": " + t);
                 }
+                return new PackageNamesLookup(LookupStatus.QUERY_ERROR, new String[0]);
             }
-            return null;
         } finally {
             Binder.restoreCallingIdentity(token);
         }
@@ -1367,8 +1451,16 @@ public class HiderModule implements IXposedHookLoadPackage {
                                 // wrong thing (or nothing) and never matched a hidden
                                 // package's uid.
                                 Integer uid = secondIntArg(param.args);
-                                packageName = (uid == null) ? null
+                                HiddenPackageLookup lookup = uid == null
+                                        ? new HiddenPackageLookup(LookupStatus.QUERY_ERROR, null)
                                         : firstHiddenPackageForUid(uid, hidden);
+                                if (lookup.status == LookupStatus.QUERY_ERROR) {
+                                    XposedBridge.log(TAG + " blocked setUidMode because package "
+                                            + "lookup failed for uid=" + uid);
+                                    param.setResult(null);
+                                    return;
+                                }
+                                packageName = lookup.packageName;
                             }
 
                             if (packageName == null) {
@@ -1498,12 +1590,33 @@ public class HiderModule implements IXposedHookLoadPackage {
 
                             boolean protectsHiddenPackage = hidden.contains(packageName);
                             Integer userId = lastIntArg(param.args);
-                            if (!protectsHiddenPackage && userId != null) {
-                                Integer targetUid = resolvePackageUid(packageName, userId);
-                                if (targetUid != null) {
-                                    protectsHiddenPackage =
-                                            firstHiddenPackageForUid(targetUid, hidden) != null;
+                            boolean lookupFailed = false;
+                            if (!protectsHiddenPackage) {
+                                if (userId == null) {
+                                    lookupFailed = true;
+                                } else {
+                                    PackageUidLookup uidLookup =
+                                            resolvePackageUid(packageName, userId);
+                                    if (uidLookup.status == LookupStatus.QUERY_ERROR) {
+                                        lookupFailed = true;
+                                    } else if (uidLookup.status == LookupStatus.FOUND) {
+                                        HiddenPackageLookup hiddenLookup =
+                                                firstHiddenPackageForUid(uidLookup.uid, hidden);
+                                        if (hiddenLookup.status == LookupStatus.QUERY_ERROR) {
+                                            lookupFailed = true;
+                                        } else {
+                                            protectsHiddenPackage =
+                                                    hiddenLookup.status == LookupStatus.FOUND;
+                                        }
+                                    }
                                 }
+                            }
+                            if (lookupFailed) {
+                                XposedBridge.log(TAG + " blocked " + param.method.getName()
+                                        + " because package/UID lookup failed for "
+                                        + packageName + " (user=" + userId + ")");
+                                param.setResult(null);
+                                return;
                             }
                             if (!protectsHiddenPackage) return;
 
