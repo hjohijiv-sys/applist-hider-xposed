@@ -279,6 +279,9 @@ public class HiderModule implements IXposedHookLoadPackage {
      */
     private static boolean isCallerExemptByUid(Integer targetUid, int callingUid) {
         if (callingUid == 0) return true; // root sees/can do everything
+        // TEMPORARY diagnostic bypass: allow shell (uid 2000) to resolve hidden
+        // packages so suspension hooks can be tested independently of visibility.
+        if (callingUid == 2000 && isVisibilityDiagnosticBypassEnabled()) return true;
         int callingAppId = callingUid % PER_USER_RANGE;
         int callingPid = Binder.getCallingPid();
 
@@ -302,6 +305,18 @@ public class HiderModule implements IXposedHookLoadPackage {
         // Compare full UIDs so identical appIds in different users
         // cannot grant each other the self-visibility exemption.
         return targetUid != null && targetUid == callingUid;
+    }
+
+    /** Temporary test-only property gate; defaults to disabled. */
+    private static boolean isVisibilityDiagnosticBypassEnabled() {
+        try {
+            Class<?> systemProperties = Class.forName("android.os.SystemProperties");
+            Object enabled = XposedHelpers.callStaticMethod(systemProperties, "getBoolean",
+                    "persist.sys.applisthider.test_visibility_bypass", false);
+            return Boolean.TRUE.equals(enabled);
+        } catch (Throwable ignored) {
+            return false;
+        }
     }
 
     private static Integer extractUid(Object obj) {
