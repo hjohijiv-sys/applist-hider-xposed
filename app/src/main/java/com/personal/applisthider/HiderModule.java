@@ -1287,7 +1287,7 @@ public class HiderModule implements IXposedHookLoadPackage {
                 return new PackageUidLookup(LookupStatus.QUERY_ERROR, null);
             }
             Object value = XposedHelpers.callMethod(pmBinder, "getPackageUid",
-                    packageName, 0L, userId);
+                    packageName, 0, userId);
             if (!(value instanceof Integer) || ((Integer) value) < 0) {
                 return new PackageUidLookup(LookupStatus.QUERY_ERROR, null);
             }
