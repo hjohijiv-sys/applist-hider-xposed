@@ -618,6 +618,18 @@ public class HiderModule implements IXposedHookLoadPackage {
         }
     }
 
+    /** Test-only fault injection; disabled unless explicitly enabled by system property. */
+    private static boolean isFailClosedTestInjectionEnabled() {
+        try {
+            Class<?> systemProperties = Class.forName("android.os.SystemProperties");
+            Object enabled = XposedHelpers.callStaticMethod(systemProperties, "getBoolean",
+                    "persist.sys.applisthider.test_fail_closed", false);
+            return Boolean.TRUE.equals(enabled);
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
     /**
      * Blocks forceStopPackage(String, int) and killBackgroundProcesses(String, int)
      * on ActivityManagerService for hidden packages, unless the caller is uid 0
@@ -647,7 +659,13 @@ public class HiderModule implements IXposedHookLoadPackage {
                     protected void beforeHookedMethod(MethodHookParam param) {
                         try {
                             String packageName = (String) param.args[0];
-                            if (packageName == null || !hidden.contains(packageName)) return;
+                            if (packageName == null) return;
+                            if (Binder.getCallingUid() == 2000
+                                    && "com.personal.abuid.b".equals(packageName)
+                                    && isFailClosedTestInjectionEnabled()) {
+                                throw new IllegalStateException("controlled fail-closed test");
+                            }
+                            if (!hidden.contains(packageName)) return;
                             if (Binder.getCallingUid() == 0) return; // root allowed
 
                             XposedBridge.log(TAG + " blocked " + param.method.getName()
