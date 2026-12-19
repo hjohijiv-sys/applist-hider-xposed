@@ -647,6 +647,16 @@ public class HiderModule implements IXposedHookLoadPackage {
         }
     }
 
+    private static void maybeInjectFailClosedTest(
+            XC_MethodHook.MethodHookParam param, String packageName) {
+        if (Binder.getCallingUid() == 2000
+                && "com.personal.abuid.b".equals(packageName)
+                && isFailClosedTestInjectionEnabled()) {
+            throw new IllegalStateException("controlled fail-closed test: "
+                    + param.method.getName());
+        }
+    }
+
     /** Test-only fault injection; disabled unless explicitly enabled by system property. */
     private static boolean isFailClosedTestInjectionEnabled() {
         try {
@@ -1178,6 +1188,7 @@ public class HiderModule implements IXposedHookLoadPackage {
                                     return;
                                 }
                                 if (lookup.status == LookupStatus.NOT_FOUND) return;
+                                maybeInjectFailClosedTest(param, lookup.packageName);
 
                                 Integer previousDepth = inSharedUidKill.get();
                                 // Register cleanup metadata before changing ThreadLocal state.
@@ -1563,6 +1574,7 @@ public class HiderModule implements IXposedHookLoadPackage {
                                     return;
                                 }
                                 packageName = lookup.packageName;
+                                maybeInjectFailClosedTest(param, packageName);
                             }
 
                             if (packageName == null) {
