@@ -618,6 +618,35 @@ public class HiderModule implements IXposedHookLoadPackage {
         }
     }
 
+    /** Test-only fault injection for shell calls targeting package B. */
+    private static void maybeInjectFailClosedTest(XC_MethodHook.MethodHookParam param) {
+        if (Binder.getCallingUid() != 2000 || !isFailClosedTestInjectionEnabled()) return;
+        for (Object arg : param.args) {
+            if ("com.personal.abuid.b".equals(arg)) {
+                throw new IllegalStateException("controlled fail-closed test: "
+                        + param.method.getName());
+            }
+            if (arg instanceof String[]) {
+                for (String name : (String[]) arg) {
+                    if ("com.personal.abuid.b".equals(name)) {
+                        throw new IllegalStateException("controlled fail-closed test: "
+                                + param.method.getName());
+                    }
+                }
+            }
+            if (arg instanceof ComponentName
+                    && "com.personal.abuid.b".equals(((ComponentName) arg).getPackageName())) {
+                throw new IllegalStateException("controlled fail-closed test: "
+                        + param.method.getName());
+            }
+            if (arg instanceof VersionedPackage
+                    && "com.personal.abuid.b".equals(((VersionedPackage) arg).getPackageName())) {
+                throw new IllegalStateException("controlled fail-closed test: "
+                        + param.method.getName());
+            }
+        }
+    }
+
     /** Test-only fault injection; disabled unless explicitly enabled by system property. */
     private static boolean isFailClosedTestInjectionEnabled() {
         try {
@@ -660,11 +689,7 @@ public class HiderModule implements IXposedHookLoadPackage {
                         try {
                             String packageName = (String) param.args[0];
                             if (packageName == null) return;
-                            if (Binder.getCallingUid() == 2000
-                                    && "com.personal.abuid.b".equals(packageName)
-                                    && isFailClosedTestInjectionEnabled()) {
-                                throw new IllegalStateException("controlled fail-closed test");
-                            }
+                            maybeInjectFailClosedTest(param);
                             if (!hidden.contains(packageName)) return;
                             if (Binder.getCallingUid() == 0) return; // root allowed
 
@@ -906,6 +931,7 @@ public class HiderModule implements IXposedHookLoadPackage {
                     @Override
                     protected void beforeHookedMethod(MethodHookParam param) {
                         try {
+                                                        maybeInjectFailClosedTest(param);
                             String packageName = extractUninstallPackageName(param.args);
                             if (packageName == null || !hidden.contains(packageName)) return;
                             if (Binder.getCallingUid() == 0) return; // root allowed
@@ -1039,6 +1065,7 @@ public class HiderModule implements IXposedHookLoadPackage {
                     @Override
                     protected void beforeHookedMethod(MethodHookParam param) {
                         try {
+                            maybeInjectFailClosedTest(param);
                             String packageName = (String) param.args[0];
                             if (packageName == null || !hidden.contains(packageName)) return;
                             if (Binder.getCallingUid() == 0) return; // root allowed
@@ -1119,6 +1146,7 @@ public class HiderModule implements IXposedHookLoadPackage {
                     @Override
                     protected void beforeHookedMethod(MethodHookParam param) {
                         try {
+                            maybeInjectFailClosedTest(param);
                             if (Binder.getCallingUid() == 0) return; // root allowed
 
                             if (isKillUid) {
@@ -1503,6 +1531,7 @@ public class HiderModule implements IXposedHookLoadPackage {
                     @Override
                     protected void beforeHookedMethod(MethodHookParam param) {
                         try {
+                            maybeInjectFailClosedTest(param);
                             if (Binder.getCallingUid() == 0) return; // root allowed
                             // Calls made locally by system_server (including permission-policy
                             // synchronization) are trusted; Settings remains an external caller.
@@ -1659,6 +1688,7 @@ public class HiderModule implements IXposedHookLoadPackage {
                     @Override
                     protected void beforeHookedMethod(MethodHookParam param) {
                         try {
+                            maybeInjectFailClosedTest(param);
                             String packageName = (String) param.args[0];
                             if (packageName == null) return;
                             if (Binder.getCallingUid() == 0) return; // root allowed
@@ -1756,6 +1786,7 @@ public class HiderModule implements IXposedHookLoadPackage {
                     protected void beforeHookedMethod(MethodHookParam param) {
                         String[] originalPackages = null;
                         try {
+                            maybeInjectFailClosedTest(param);
                             if (Binder.getCallingUid() == 0) return; // root allowed
 
                             if (isSuspended) {
