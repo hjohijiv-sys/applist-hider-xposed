@@ -113,10 +113,12 @@ public class HiderModule implements IXposedHookLoadPackage {
         } else if (returnType == void.class) {
             param.setResult(null);
         } else {
-            // Unknown return contract: do not fabricate a value that could
-            // break system_server. Log and leave the original call untouched.
-            XposedBridge.log(TAG + " cannot fail-close unsupported return type "
-                    + returnType.getName() + " for " + param.method);
+            // No safe value is known for this signature. Propagate a security
+            // failure instead of silently allowing the original operation.
+            XposedBridge.log(TAG + " fail-closed with exception for unsupported return type "
+                    + returnType.getName() + " on " + param.method);
+            param.setThrowable(new SecurityException(
+                    "AppList Hider could not safely enforce " + param.method.getName()));
         }
     }
 
