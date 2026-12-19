@@ -34,6 +34,8 @@ public class HiderModule implements IXposedHookLoadPackage {
 
     private static final String TAG = "[AppListHider]";
     private static final String SUSPEND_HIDDEN_PACKAGES_EXTRA = "applisthider.hiddenSuspendPackages";
+    private static final String SHARED_UID_KILL_EXTRA = "applisthider.sharedUidKill";
+    private static final String PREVIOUS_KILL_DEPTH_EXTRA = "applisthider.previousKillDepth";
 
     /** Android's per-user uid range (UserHandle.PER_USER_RANGE, @hide). */
     private static final int PER_USER_RANGE = 100000;
@@ -94,6 +96,36 @@ public class HiderModule implements IXposedHookLoadPackage {
 
     /** Active only while a non-root killUid request is removing processes. */
     private static final ThreadLocal<Integer> inSharedUidKill = new ThreadLocal<>();
+
+    /**
+     * Supplies a safe result for a blocked enforcement hook. All methods
+     * covered here are void, boolean, or String[]-returning framework APIs.
+     */
+    private static void setEnforcementBlockedResult(XC_MethodHook.MethodHookParam param) {
+        Class<?> returnType = param.method.getReturnType();
+        if (returnType == boolean.class || returnType == Boolean.class) {
+            param.setResult(false);
+        } else if (returnType == String[].class) {
+            Object[] args = param.args;
+            String[] requested = args.length > 0 && args[0] instanceof String[]
+                    ? (String[]) args[0] : null;
+            param.setResult(requested == null ? new String[0] : requested.clone());
+        } else if (returnType == void.class) {
+            param.setResult(null);
+        } else {
+            // Unknown return contract: do not fabricate a value that could
+            // break system_server. Log and leave the original call untouched.
+            XposedBridge.log(TAG + " cannot fail-close unsupported return type "
+                    + returnType.getName() + " for " + param.method);
+        }
+    }
+
+    private static void restoreSharedUidKillDepth(XC_MethodHook.MethodHookParam param) {
+        if (!Boolean.TRUE.equals(param.getObjectExtra(SHARED_UID_KILL_EXTRA))) return;
+        Integer previousDepth = (Integer) param.getObjectExtra(PREVIOUS_KILL_DEPTH_EXTRA);
+        if (previousDepth == null) inSharedUidKill.remove();
+        else inSharedUidKill.set(previousDepth);
+    }
 
     /**
      * Set view that always reads HiddenListStore.live at call time, instead
@@ -622,7 +654,8 @@ public class HiderModule implements IXposedHookLoadPackage {
                             param.setResult(null);
                         } catch (Throwable t) {
                             XposedBridge.log(TAG + " " + method.getName()
-                                    + " block error: " + t);
+                                    + " enforcement check failed; blocking: " + t);
+                            setEnforcementBlockedResult(param);
                         }
                     }
                 });
@@ -860,11 +893,13 @@ public class HiderModule implements IXposedHookLoadPackage {
                             XposedBridge.log(TAG + " blocked uninstall of " + packageName
                                     + " via " + param.method.getName()
                                     + " from uid=" + Binder.getCallingUid());
-                            notifyUninstallFailure(param.args, packageName);
+                            // Stop the framework operation before notifying observers.
                             param.setResult(null);
+                            notifyUninstallFailure(param.args, packageName);
                         } catch (Throwable t) {
                             XposedBridge.log(TAG + " " + param.method.getName()
-                                    + " uninstall block error: " + t);
+                                    + " uninstall enforcement check failed; blocking: " + t);
+                            setEnforcementBlockedResult(param);
                         }
                     }
                 });
@@ -990,10 +1025,13 @@ public class HiderModule implements IXposedHookLoadPackage {
 
                             XposedBridge.log(TAG + " blocked clearApplicationUserData of "
                                     + packageName + " from uid=" + Binder.getCallingUid());
-                            notifyClearUserDataFailure(param.args, packageName);
+                            // Return failure before invoking the observer callback.
                             param.setResult(false);
+                            notifyClearUserDataFailure(param.args, packageName);
                         } catch (Throwable t) {
-                            XposedBridge.log(TAG + " clearApplicationUserData block error: " + t);
+                            XposedBridge.log(TAG + " clearApplicationUserData enforcement check "
+                                    + "failed; blocking: " + t);
+                            setEnforcementBlockedResult(param);
                         }
                     }
                 });
@@ -1094,9 +1132,10 @@ public class HiderModule implements IXposedHookLoadPackage {
                                 if (lookup.status == LookupStatus.NOT_FOUND) return;
 
                                 Integer previousDepth = inSharedUidKill.get();
-                                param.setObjectExtra("applisthider.previousKillDepth", previousDepth);
+                                // Register cleanup metadata before changing ThreadLocal state.
+                                param.setObjectExtra(PREVIOUS_KILL_DEPTH_EXTRA, previousDepth);
+                                param.setObjectExtra(SHARED_UID_KILL_EXTRA, Boolean.TRUE);
                                 inSharedUidKill.set(previousDepth == null ? 1 : previousDepth + 1);
-                                param.setObjectExtra("applisthider.sharedUidKill", Boolean.TRUE);
                                 XposedBridge.log(TAG + " applying per-process killUid protection"
                                         + " for uid=" + uid + " from caller="
                                         + Binder.getCallingUid());
@@ -1112,19 +1151,33 @@ public class HiderModule implements IXposedHookLoadPackage {
                                     + " from uid=" + Binder.getCallingUid());
                             param.setResult(null);
                         } catch (Throwable t) {
-                            XposedBridge.log(TAG + " " + name + " block error: " + t);
+                            if (isKillUid) {
+                                // If setup failed after setting the ThreadLocal, restore it
+                                // immediately; also prevent the unfiltered UID-wide kill.
+                                try {
+                                    restoreSharedUidKillDepth(param);
+                                } catch (Throwable cleanupError) {
+                                    inSharedUidKill.remove();
+                                    XposedBridge.log(TAG + " killUid ThreadLocal cleanup failed: "
+                                            + cleanupError);
+                                }
+                            }
+                            XposedBridge.log(TAG + " " + name
+                                    + " enforcement check failed; blocking: " + t);
+                            setEnforcementBlockedResult(param);
                         }
                     }
 
                     @Override
                     protected void afterHookedMethod(MethodHookParam param) {
-                        if (isKillUid
-                                && Boolean.TRUE.equals(param.getObjectExtra(
-                                        "applisthider.sharedUidKill"))) {
-                            Integer previousDepth = (Integer) param.getObjectExtra(
-                                    "applisthider.previousKillDepth");
-                            if (previousDepth == null) inSharedUidKill.remove();
-                            else inSharedUidKill.set(previousDepth);
+                        if (!isKillUid) return;
+                        try {
+                            restoreSharedUidKillDepth(param);
+                        } catch (Throwable t) {
+                            // A stale shared-UID mode is more dangerous than losing
+                            // nested depth information; clear it unconditionally.
+                            inSharedUidKill.remove();
+                            XposedBridge.log(TAG + " killUid ThreadLocal cleanup failed: " + t);
                         }
                     }
                 });
@@ -1480,7 +1533,9 @@ public class HiderModule implements IXposedHookLoadPackage {
                                     + " from uid=" + Binder.getCallingUid());
                             param.setResult(null);
                         } catch (Throwable t) {
-                            XposedBridge.log(TAG + " " + name + " block error: " + t);
+                            XposedBridge.log(TAG + " " + name
+                                    + " enforcement check failed; blocking: " + t);
+                            setEnforcementBlockedResult(param);
                         }
                     }
                 });
@@ -1628,7 +1683,8 @@ public class HiderModule implements IXposedHookLoadPackage {
                             param.setResult(null);
                         } catch (Throwable t) {
                             XposedBridge.log(TAG + " " + method.getName()
-                                    + " block error: " + t);
+                                    + " enforcement check failed; blocking: " + t);
+                            setEnforcementBlockedResult(param);
                         }
                     }
                 });
@@ -1738,13 +1794,25 @@ public class HiderModule implements IXposedHookLoadPackage {
                                     + " from uid=" + Binder.getCallingUid());
                             param.setResult(null);
                         } catch (Throwable t) {
-                            // A failure while splitting a suspension batch must not let a
-                            // hidden package through. Fall back to blocking the whole batch.
-                            if (isSuspended && originalPackages != null) {
-                                param.args[0] = originalPackages;
-                                param.setResult(originalPackages.clone());
+                            // If the batch was not yet copied, the original argument is
+                            // still intact. Returning it marks every requested item failed.
+                            if (isSuspended) {
+                                String[] requested = originalPackages;
+                                if (requested == null && param.args.length > 0
+                                        && param.args[0] instanceof String[]) {
+                                    requested = (String[]) param.args[0];
+                                }
+                                if (requested != null) {
+                                    param.args[0] = requested;
+                                    param.setResult(requested.clone());
+                                } else {
+                                    setEnforcementBlockedResult(param);
+                                }
+                            } else {
+                                setEnforcementBlockedResult(param);
                             }
-                            XposedBridge.log(TAG + " " + name + " block error: " + t);
+                            XposedBridge.log(TAG + " " + name
+                                    + " enforcement check failed; blocking: " + t);
                         }
                     }
 
@@ -1769,7 +1837,13 @@ public class HiderModule implements IXposedHookLoadPackage {
                             param.setResult(failures.toArray(new String[0]));
                         } catch (Throwable t) {
                             XposedBridge.log(TAG + " " + name
-                                    + " suspension result merge error: " + t);
+                                    + " suspension result merge failed: " + t);
+                            Object hiddenResult = param.getObjectExtra(
+                                    SUSPEND_HIDDEN_PACKAGES_EXTRA);
+                            if (hiddenResult instanceof String[]) {
+                                // At minimum, report every hidden member as failed.
+                                param.setResult(((String[]) hiddenResult).clone());
+                            }
                         }
                     }
                 });
