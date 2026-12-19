@@ -102,7 +102,7 @@ public class HiderModule implements IXposedHookLoadPackage {
      * covered here are void, boolean, or String[]-returning framework APIs.
      */
     private static void setEnforcementBlockedResult(XC_MethodHook.MethodHookParam param) {
-        Class<?> returnType = param.method.getReturnType();
+        Class<?> returnType = ((Method) param.method).getReturnType();
         if (returnType == boolean.class || returnType == Boolean.class) {
             param.setResult(false);
         } else if (returnType == String[].class) {
