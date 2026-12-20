@@ -6,6 +6,7 @@ on:
       - main
       - "experiments/**"
       - "fix/**"
+      - "test/fail-closed-injection"
   pull_request:
     branches:
       - main
