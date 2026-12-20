@@ -901,7 +901,26 @@ public class HiderModule implements IXposedHookLoadPackage {
                         } catch (Throwable t) {
                             XposedBridge.log(TAG + " " + param.method.getName()
                                     + " uninstall enforcement check failed; blocking: " + t);
-                            setEnforcementBlockedResult(param);
+                            String packageName = null;
+                            try {
+                                packageName = extractUninstallPackageName(param.args);
+                            } catch (Throwable extractionError) {
+                                XposedBridge.log(TAG + " could not extract package name while "
+                                        + "reporting blocked uninstall: " + extractionError);
+                            }
+                            try {
+                                setEnforcementBlockedResult(param);
+                            } finally {
+                                // The caller may be synchronously waiting for this callback
+                                // (notably pm uninstall's IntentSender). Fail closed must also
+                                // complete that request, even when the enforcement check throws.
+                                if (packageName != null) {
+                                    notifyUninstallFailure(param.args, packageName);
+                                } else {
+                                    XposedBridge.log(TAG + " blocked uninstall without a "
+                                            + "recoverable package name; failure callback skipped");
+                                }
+                            }
                         }
                     }
                 });
