@@ -1257,19 +1257,23 @@ public class HiderModule implements IXposedHookLoadPackage {
                                 // immediately; also prevent the unfiltered UID-wide kill.
                                 try {
                                     restoreSharedUidKillDepth(param);
-                                    Integer expectedDepth = (Integer) param.getObjectExtra(
-                                            PREVIOUS_KILL_DEPTH_EXTRA);
-                                    Integer actualDepth = inSharedUidKill.get();
-                                    boolean restored = expectedDepth == null
-                                            ? actualDepth == null : expectedDepth.equals(actualDepth);
-                                    if (!restored) {
-                                        inSharedUidKill.remove();
-                                        XposedBridge.log(TAG + " killUid ThreadLocal cleanup "
-                                                + "verification failed; state forcibly cleared");
-                                    } else if (isSharedUidKillCleanupTestEnabled()) {
-                                        XposedBridge.log(TAG + " killUid ThreadLocal cleanup "
-                                                + "verified after injected exception; depth="
-                                                + actualDepth);
+                                    if (Boolean.TRUE.equals(param.getObjectExtra(
+                                            SHARED_UID_KILL_EXTRA))) {
+                                        Integer expectedDepth = (Integer) param.getObjectExtra(
+                                                PREVIOUS_KILL_DEPTH_EXTRA);
+                                        Integer actualDepth = inSharedUidKill.get();
+                                        boolean restored = expectedDepth == null
+                                                ? actualDepth == null
+                                                : expectedDepth.equals(actualDepth);
+                                        if (!restored) {
+                                            inSharedUidKill.remove();
+                                            XposedBridge.log(TAG + " killUid ThreadLocal cleanup "
+                                                    + "verification failed; state forcibly cleared");
+                                        } else if (isSharedUidKillCleanupTestEnabled()) {
+                                            XposedBridge.log(TAG + " killUid ThreadLocal cleanup "
+                                                    + "verified after injected exception; depth="
+                                                    + actualDepth);
+                                        }
                                     }
                                 } catch (Throwable cleanupError) {
                                     inSharedUidKill.remove();
