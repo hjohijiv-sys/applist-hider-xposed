@@ -36,6 +36,8 @@ public class HiderModule implements IXposedHookLoadPackage {
     private static final String SUSPEND_HIDDEN_PACKAGES_EXTRA = "applisthider.hiddenSuspendPackages";
     private static final String SHARED_UID_KILL_EXTRA = "applisthider.sharedUidKill";
     private static final String PREVIOUS_KILL_DEPTH_EXTRA = "applisthider.previousKillDepth";
+    private static final String SHARED_UID_KILL_REGISTRATION_TEST_EXTRA =
+            "applisthider.sharedUidKillRegistrationTest";
 
     /** Android's per-user uid range (UserHandle.PER_USER_RANGE, @hide). */
     private static final int PER_USER_RANGE = 100000;
@@ -702,6 +704,7 @@ public class HiderModule implements IXposedHookLoadPackage {
                 && "killUidForPermissionChange".equals(param.method.getName())
                 && "com.personal.abuid.b".equals(packageName)
                 && isSharedUidKillRegistrationTestEnabled()) {
+            param.setObjectExtra(SHARED_UID_KILL_REGISTRATION_TEST_EXTRA, Boolean.TRUE);
             throw new IllegalStateException(
                     "controlled ThreadLocal cleanup test: during metadata registration");
         }
@@ -1288,12 +1291,14 @@ public class HiderModule implements IXposedHookLoadPackage {
                                     if (metadataRegistered) {
                                         expectedDepth = (Integer) param.getObjectExtra(
                                                 PREVIOUS_KILL_DEPTH_EXTRA);
-                                    } else if (isSharedUidKillRegistrationTestEnabled()) {
+                                    } else if (Boolean.TRUE.equals(param.getObjectExtra(
+                                            SHARED_UID_KILL_REGISTRATION_TEST_EXTRA))) {
                                         expectedDepth = (Integer) param.getObjectExtra(
                                                 PREVIOUS_KILL_DEPTH_EXTRA);
                                     }
-                                    if (metadataRegistered
-                                            || isSharedUidKillRegistrationTestEnabled()) {
+                                    if (metadataRegistered || Boolean.TRUE.equals(
+                                            param.getObjectExtra(
+                                                    SHARED_UID_KILL_REGISTRATION_TEST_EXTRA))) {
                                         Integer actualDepth = inSharedUidKill.get();
                                         boolean restored = expectedDepth == null
                                                 ? actualDepth == null
@@ -1303,7 +1308,8 @@ public class HiderModule implements IXposedHookLoadPackage {
                                             XposedBridge.log(TAG + " killUid ThreadLocal cleanup "
                                                     + "verification failed; state forcibly cleared");
                                         } else if (isSharedUidKillCleanupTestEnabled()
-                                                || isSharedUidKillRegistrationTestEnabled()) {
+                                                || Boolean.TRUE.equals(param.getObjectExtra(
+                                                        SHARED_UID_KILL_REGISTRATION_TEST_EXTRA))) {
                                             XposedBridge.log(TAG + " killUid ThreadLocal cleanup "
                                                     + "verified after injected exception; depth="
                                                     + actualDepth);
