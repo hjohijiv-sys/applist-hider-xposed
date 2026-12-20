@@ -1075,7 +1075,6 @@ public class HiderModule implements IXposedHookLoadPackage {
                     @Override
                     protected void beforeHookedMethod(MethodHookParam param) {
                         try {
-                            maybeInjectFailClosedTest(param);
                             String packageName = (String) param.args[0];
                             if (packageName == null || !hidden.contains(packageName)) return;
                             if (Binder.getCallingUid() == 0) return; // root allowed
@@ -1156,7 +1155,6 @@ public class HiderModule implements IXposedHookLoadPackage {
                     @Override
                     protected void beforeHookedMethod(MethodHookParam param) {
                         try {
-                            maybeInjectFailClosedTest(param);
                             if (Binder.getCallingUid() == 0) return; // root allowed
 
                             if (isKillUid) {
@@ -1188,7 +1186,9 @@ public class HiderModule implements IXposedHookLoadPackage {
                                     return;
                                 }
                                 if (lookup.status == LookupStatus.NOT_FOUND) return;
-                                maybeInjectFailClosedTest(param, lookup.packageName);
+                                if ("killUidForPermissionChange".equals(name)) {
+                                    maybeInjectFailClosedTest(param, lookup.packageName);
+                                }
 
                                 Integer previousDepth = inSharedUidKill.get();
                                 // Register cleanup metadata before changing ThreadLocal state.
