@@ -1700,7 +1700,6 @@ public class HiderModule implements IXposedHookLoadPackage {
                     @Override
                     protected void beforeHookedMethod(MethodHookParam param) {
                         try {
-                            maybeInjectFailClosedTest(param);
                             String packageName = (String) param.args[0];
                             if (packageName == null) return;
                             if (Binder.getCallingUid() == 0) return; // root allowed
