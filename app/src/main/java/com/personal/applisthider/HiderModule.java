@@ -657,6 +657,17 @@ public class HiderModule implements IXposedHookLoadPackage {
         }
     }
 
+    /** Test-only fault injection for the system_server permission-revocation kill path. */
+    private static void maybeInjectPermissionChangeKillFailClosedTest(
+            XC_MethodHook.MethodHookParam param, String packageName) {
+        if (Binder.getCallingUid() == 1000
+                && "com.personal.abuid.b".equals(packageName)
+                && isFailClosedTestInjectionEnabled()) {
+            throw new IllegalStateException("controlled fail-closed test: "
+                    + param.method.getName());
+        }
+    }
+
     /** Test-only fault injection; disabled unless explicitly enabled by system property. */
     private static boolean isFailClosedTestInjectionEnabled() {
         try {
@@ -1187,7 +1198,8 @@ public class HiderModule implements IXposedHookLoadPackage {
                                 }
                                 if (lookup.status == LookupStatus.NOT_FOUND) return;
                                 if ("killUidForPermissionChange".equals(name)) {
-                                    maybeInjectFailClosedTest(param, lookup.packageName);
+                                    maybeInjectPermissionChangeKillFailClosedTest(
+                                            param, lookup.packageName);
                                 }
 
                                 Integer previousDepth = inSharedUidKill.get();
