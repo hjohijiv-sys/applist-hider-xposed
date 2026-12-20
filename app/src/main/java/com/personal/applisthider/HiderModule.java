@@ -38,6 +38,8 @@ public class HiderModule implements IXposedHookLoadPackage {
     private static final String PREVIOUS_KILL_DEPTH_EXTRA = "applisthider.previousKillDepth";
     private static final String SHARED_UID_KILL_REGISTRATION_TEST_EXTRA =
             "applisthider.sharedUidKillRegistrationTest";
+    private static final String SHARED_UID_KILL_FOLLOWUP_TEST_EXTRA =
+            "applisthider.sharedUidKillFollowupTest";
 
     /** Android's per-user uid range (UserHandle.PER_USER_RANGE, @hide). */
     private static final int PER_USER_RANGE = 100000;
@@ -122,6 +124,11 @@ public class HiderModule implements IXposedHookLoadPackage {
             param.setThrowable(new SecurityException(
                     "AppList Hider could not safely enforce " + param.method.getName()));
         }
+    }
+
+    /** Shared predicate used by the real ProcessList hook and same-thread follow-up probe. */
+    private static boolean isSharedUidKillFilteringActive() {
+        return inSharedUidKill.get() != null;
     }
 
     private static void restoreSharedUidKillDepth(XC_MethodHook.MethodHookParam param) {
@@ -707,6 +714,17 @@ public class HiderModule implements IXposedHookLoadPackage {
             param.setObjectExtra(SHARED_UID_KILL_REGISTRATION_TEST_EXTRA, Boolean.TRUE);
             throw new IllegalStateException(
                     "controlled ThreadLocal cleanup test: during metadata registration");
+        }
+    }
+
+    private static boolean isSharedUidKillFollowupTestEnabled() {
+        try {
+            Class<?> systemProperties = Class.forName("android.os.SystemProperties");
+            Object enabled = XposedHelpers.callStaticMethod(systemProperties, "getBoolean",
+                    "persist.sys.applisthider.test_threadlocal_followup", false);
+            return Boolean.TRUE.equals(enabled);
+        } catch (Throwable ignored) {
+            return false;
         }
     }
 
@@ -1315,6 +1333,25 @@ public class HiderModule implements IXposedHookLoadPackage {
                                                     + actualDepth);
                                         }
                                     }
+                                    boolean injectedLifecycleFailure =
+                                            isSharedUidKillCleanupTestEnabled()
+                                            || Boolean.TRUE.equals(param.getObjectExtra(
+                                                    SHARED_UID_KILL_REGISTRATION_TEST_EXTRA));
+                                    if (injectedLifecycleFailure
+                                            && isSharedUidKillFollowupTestEnabled()) {
+                                        // Synchronous probe on this same system_server thread,
+                                        // using the exact predicate used by ProcessList filtering.
+                                        if (isSharedUidKillFilteringActive()) {
+                                            inSharedUidKill.remove();
+                                            XposedBridge.log(TAG + " killUid same-thread "
+                                                    + "follow-up check failed; stale filtering "
+                                                    + "state forcibly cleared");
+                                        } else {
+                                            XposedBridge.log(TAG + " killUid same-thread "
+                                                    + "follow-up check passed; shared-UID "
+                                                    + "filtering inactive");
+                                        }
+                                    }
                                 } catch (Throwable cleanupError) {
                                     inSharedUidKill.remove();
                                     XposedBridge.log(TAG + " killUid ThreadLocal cleanup failed: "
@@ -1377,7 +1414,7 @@ public class HiderModule implements IXposedHookLoadPackage {
                 XposedBridge.hookMethod(method, new XC_MethodHook() {
                     @Override
                     protected void beforeHookedMethod(MethodHookParam param) {
-                        if (inSharedUidKill.get() == null) return;
+                        if (!isSharedUidKillFilteringActive()) return;
                         try {
                             Object processRecord = param.args[0];
                             if (!processContainsOnlyHiddenPackages(processRecord, hidden)) {
