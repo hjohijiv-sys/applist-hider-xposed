@@ -38,8 +38,6 @@ public class HiderModule implements IXposedHookLoadPackage {
     private static final String PREVIOUS_KILL_DEPTH_EXTRA = "applisthider.previousKillDepth";
     private static final String SHARED_UID_KILL_REGISTRATION_TEST_EXTRA =
             "applisthider.sharedUidKillRegistrationTest";
-    private static final String SHARED_UID_KILL_FOLLOWUP_TEST_EXTRA =
-            "applisthider.sharedUidKillFollowupTest";
 
     /** Android's per-user uid range (UserHandle.PER_USER_RANGE, @hide). */
     private static final int PER_USER_RANGE = 100000;
