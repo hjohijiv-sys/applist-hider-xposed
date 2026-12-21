@@ -3,6 +3,8 @@ package com.personal.applisthider;
 import android.app.Activity;
 import android.os.Bundle;
 import android.widget.TextView;
+import java.io.BufferedReader;
+import java.io.FileReader;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -14,7 +16,7 @@ public class MainActivity extends Activity {
     @Override protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         statusView = new TextView(this);
-        statusView.setText("AppList Hider\\n\\nChecking protection status...");
+        statusView.setText("AppList Hider\n\nChecking protection status...");
         statusView.setPadding(48, 72, 48, 48);
         statusView.setTextSize(16);
         setContentView(statusView);
@@ -29,37 +31,54 @@ public class MainActivity extends Activity {
         });
     }
 
+    private String currentBootId() {
+        try (BufferedReader r = new BufferedReader(
+                new FileReader("/proc/sys/kernel/random/boot_id"))) {
+            String value = r.readLine();
+            return value == null ? "unknown" : value.trim();
+        } catch (Throwable t) { return "unknown"; }
+    }
+
     private String buildDisplay(int hiddenCount, String report) {
-        StringBuilder b = new StringBuilder("AppList Hider\\n\\n")
-                .append(hiddenCount).append(" hidden package(s)\\n\\n");
+        StringBuilder b = new StringBuilder("AppList Hider\n\n")
+                .append(hiddenCount).append(" hidden package(s)\n\n");
         if (report == null || report.trim().isEmpty()) {
-            b.append("PROTECTION STATUS: UNKNOWN\\n")
-             .append("No current system_server report was found. Check module activation and reboot.");
-        } else {
-            String[] lines = report.split("\\n");
-            String boot = "unknown";
-            int ok = 0, failed = 0;
-            StringBuilder details = new StringBuilder();
-            for (String line : lines) {
-                if (line.startsWith("bootId=")) boot = line.substring(7);
-                else if (line.contains("|")) {
-                    String[] parts = line.split("\\|", 3);
-                    if (parts.length >= 2) {
-                        boolean good = "OK".equals(parts[1]);
-                        if (good) ok++; else failed++;
-                        details.append(good ? "✓ " : "✗ ")
-                               .append(parts[0]).append(": ")
-                               .append(parts.length > 2 ? parts[2] : parts[1]).append('\\n');
-                    }
+            b.append("PROTECTION STATUS: UNKNOWN\n")
+             .append("No system_server report was found. Check module activation and reboot.");
+            return b.toString();
+        }
+
+        String[] lines = report.split("\\n");
+        String boot = "unknown";
+        int ok = 0, failed = 0;
+        StringBuilder details = new StringBuilder();
+        for (String line : lines) {
+            if (line.startsWith("bootId=")) boot = line.substring(7);
+            else if (line.contains("|")) {
+                String[] parts = line.split("\\|", 3);
+                if (parts.length >= 2) {
+                    boolean good = "OK".equals(parts[1]);
+                    if (good) ok++; else failed++;
+                    details.append(good ? "✓ " : "✗ ")
+                           .append(parts[0]).append(": ")
+                           .append(parts.length > 2 ? parts[2] : parts[1]).append('\n');
                 }
             }
-            if (ok == 0 && failed == 0) b.append("PROTECTION STATUS: UNKNOWN\\nNo hooks reported.");
-            else if (failed == 0 && ok >= 4) b.append("PROTECTION STATUS: ACTIVE\\nAll tracked essential hooks installed.");
-            else if (ok == 0) b.append("PROTECTION STATUS: COMPROMISED\\nNo essential hook installation confirmed.");
-            else b.append("PROTECTION STATUS: PARTIAL\\nSome essential hooks failed or are not confirmed.");
-            b.append("\\nBoot ID: ").append(boot).append("\\n\\n").append(details);
         }
-        return b.append("\\n\\nEnable this module in Vector/LSPosed (scope: android) and reboot after changes.").toString();
+
+        String currentBoot = currentBootId();
+        if ("unknown".equals(boot) || "unknown".equals(currentBoot) || !boot.equals(currentBoot)) {
+            b.append("PROTECTION STATUS: UNKNOWN\n")
+             .append("No valid report for the current boot. Ensure the module is enabled and reboot.");
+        } else if (ok == 4 && failed == 0) {
+            b.append("PROTECTION STATUS: ACTIVE\nAll tracked essential hook groups installed.");
+        } else if (ok == 0) {
+            b.append("PROTECTION STATUS: COMPROMISED\nNo essential hook group was confirmed.");
+        } else {
+            b.append("PROTECTION STATUS: PARTIAL\nSome essential hook groups failed or are unconfirmed.");
+        }
+        b.append("\nBoot ID: ").append(boot).append("\n\n").append(details);
+        return b.append("\n\nEnable this module in Vector/LSPosed (scope: android) and reboot after changes.").toString();
     }
 
     @Override protected void onDestroy() {
