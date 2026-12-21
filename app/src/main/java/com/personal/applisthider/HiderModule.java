@@ -574,15 +574,23 @@ public class HiderModule implements IXposedHookLoadPackage {
             return;
         }
 
-        int listCount = hookListMethods(cls, hidden);
-        int lookupCount = hookLookupMethods(cls, hidden);
-        int resolveCount = hookResolveInfoMethods(cls, hidden);
-        int uidCount = hookPackagesForUidMethods(cls, hidden);
-        HookStatusStore.record("ComputerEngine", listCount + lookupCount + resolveCount + uidCount > 0,
-                "lists=" + listCount + ", lookups=" + lookupCount + ", activities=" + resolveCount + ", uidPackages=" + uidCount);
-        XposedBridge.log(TAG + " ComputerEngine hooks: lists=" + listCount
-                + ", lookups=" + lookupCount + ", activities=" + resolveCount
-                + ", uidPackages=" + uidCount);
+        try {
+            int listCount = hookListMethods(cls, hidden);
+            int lookupCount = hookLookupMethods(cls, hidden);
+            int resolveCount = hookResolveInfoMethods(cls, hidden);
+            int uidCount = hookPackagesForUidMethods(cls, hidden);
+            HookStatusStore.record("ComputerEngine",
+                    listCount + lookupCount + resolveCount + uidCount > 0,
+                    "lists=" + listCount + ", lookups=" + lookupCount
+                            + ", activities=" + resolveCount + ", uidPackages=" + uidCount);
+            XposedBridge.log(TAG + " ComputerEngine hooks: lists=" + listCount
+                    + ", lookups=" + lookupCount + ", activities=" + resolveCount
+                    + ", uidPackages=" + uidCount);
+        } catch (Throwable t) {
+            HookStatusStore.record("ComputerEngine", false,
+                    "installation error: " + t.getClass().getSimpleName());
+            XposedBridge.log(TAG + " failed to hook ComputerEngine methods: " + t);
+        }
     }
 
     /**
@@ -1841,6 +1849,8 @@ public class HiderModule implements IXposedHookLoadPackage {
                         + " WARNING: setMode/setUidMode/resetAllModes not found on this build");
             }
         } catch (Throwable t) {
+            HookStatusStore.record("AppOpsService", false,
+                    "installation error: " + t.getClass().getSimpleName());
             XposedBridge.log(TAG + " failed to hook AppOpsService: " + t);
         }
     }
