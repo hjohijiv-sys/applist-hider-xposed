@@ -841,6 +841,12 @@ public class HiderModule implements IXposedHookLoadPackage {
             Class<?> cls = XposedHelpers.findClass(
                     "com.android.server.wm.ActivityTaskManagerService", lpparam.classLoader);
             int count = 0;
+            boolean forceUnsupportedKillUidSignature =
+                    isUnsupportedKillUidSignatureTestEnabled();
+            if (forceUnsupportedKillUidSignature) {
+                XposedBridge.log(TAG + " WARNING: TEST MODE forcing killUid signatures "
+                        + "to unsupported; non-root calls will fail closed");
+            }
 
             for (Method method : cls.getDeclaredMethods()) {
                 if (!"getRecentTasks".equals(method.getName())) continue;
@@ -1218,6 +1224,18 @@ public class HiderModule implements IXposedHookLoadPackage {
     // system-Context fallback) and checked against the hidden set.
     // ---------------------------------------------------------------------
 
+    /** Injection-only switch that forces killUid signatures into the unsupported path. */
+    private static boolean isUnsupportedKillUidSignatureTestEnabled() {
+        try {
+            Class<?> systemProperties = Class.forName("android.os.SystemProperties");
+            Object enabled = XposedHelpers.callStaticMethod(systemProperties, "getBoolean",
+                    "persist.sys.applisthider.test_unsupported_killuid", false);
+            return Boolean.TRUE.equals(enabled);
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
     private void hookKillExtras(XC_LoadPackage.LoadPackageParam lpparam, Set<String> hidden) {
         try {
             Class<?> cls = XposedHelpers.findClass(
@@ -1235,7 +1253,8 @@ public class HiderModule implements IXposedHookLoadPackage {
                 // signature: (int appId, int userId, String reason).
                 Class<?>[] parameterTypes = method.getParameterTypes();
                 boolean supportedKillUidSignature = !isKillUid
-                        || (parameterTypes.length == 3
+                        || (!forceUnsupportedKillUidSignature
+                        && parameterTypes.length == 3
                         && parameterTypes[0] == int.class
                         && parameterTypes[1] == int.class
                         && parameterTypes[2] == String.class);
