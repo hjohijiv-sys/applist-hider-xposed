@@ -16,7 +16,9 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
+import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageInstaller;
+import android.content.pm.PackageManager;
 import android.content.pm.VersionedPackage;
 import android.os.Binder;
 
@@ -1372,8 +1374,14 @@ public class HiderModule implements IXposedHookLoadPackage {
     }
 
     /**
-     * Resolves a package's full UID for the specified Android user. A genuine
-     * NameNotFoundException is NOT_FOUND; binder/reflection failures are errors.
+     * Resolves a package's full UID only when it is installed for the specified
+     * Android user. getPackageUid() is insufficient here: Android can calculate
+     * a per-user UID from the globally known package even when that package is
+     * not installed for that user.
+     *
+     * MATCH_UNINSTALLED_PACKAGES makes getApplicationInfo() return known
+     * uninstalled packages too; FLAG_INSTALLED then provides the authoritative
+     * per-user install state. A null result means the package is not known.
      * The lookup runs as system_server so AppsFilter cannot hide the package.
      */
     private static PackageUidLookup resolvePackageUid(String packageName, int userId) {
@@ -1384,12 +1392,23 @@ public class HiderModule implements IXposedHookLoadPackage {
             if (pmBinder == null) {
                 return new PackageUidLookup(LookupStatus.QUERY_ERROR, null);
             }
-            Object value = XposedHelpers.callMethod(pmBinder, "getPackageUid",
-                    packageName, 0, userId);
-            if (!(value instanceof Integer) || ((Integer) value) < 0) {
+
+            Object appInfo = XposedHelpers.callMethod(pmBinder, "getApplicationInfo",
+                    packageName, PackageManager.MATCH_UNINSTALLED_PACKAGES, userId);
+            if (appInfo == null) {
+                return new PackageUidLookup(LookupStatus.NOT_FOUND, null);
+            }
+
+            int flags = XposedHelpers.getIntField(appInfo, "flags");
+            if ((flags & ApplicationInfo.FLAG_INSTALLED) == 0) {
+                return new PackageUidLookup(LookupStatus.NOT_FOUND, null);
+            }
+
+            Integer uid = extractUidField(appInfo);
+            if (uid == null || uid < 0) {
                 return new PackageUidLookup(LookupStatus.QUERY_ERROR, null);
             }
-            return new PackageUidLookup(LookupStatus.FOUND, (Integer) value);
+            return new PackageUidLookup(LookupStatus.FOUND, uid);
         } catch (Throwable t) {
             if (isPackageNotFoundException(t)) {
                 return new PackageUidLookup(LookupStatus.NOT_FOUND, null);
@@ -1562,13 +1581,37 @@ public class HiderModule implements IXposedHookLoadPackage {
                             }
 
                             if (packageName == null) {
-                                if (isReset && !hidden.isEmpty()) {
+                                if (isReset) {
                                     Integer userId = firstIntArg(param.args);
-                                    XposedBridge.log(TAG + " blocked whole-user resetAllModes"
-                                            + " (user=" + userId + ", all packages) from uid="
-                                            + Binder.getCallingUid()
-                                            + " because the hidden list is non-empty");
-                                    param.setResult(null);
+                                    if (userId == null) {
+                                        throw new IllegalStateException(
+                                                "resetAllModes userId argument is unavailable");
+                                    }
+
+                                    // A whole-user reset only needs protection when at least
+                                    // one hidden package is installed for this specific user.
+                                    // A genuine lookup failure remains fail-closed.
+                                    for (String hiddenPackage : hidden) {
+                                        if (hiddenPackage == null) continue;
+                                        PackageUidLookup lookup =
+                                                resolvePackageUid(hiddenPackage, userId);
+                                        if (lookup.status == LookupStatus.QUERY_ERROR) {
+                                            XposedBridge.log(TAG + " blocked whole-user "
+                                                    + "resetAllModes because hidden-package "
+                                                    + "lookup failed for " + hiddenPackage
+                                                    + " (user=" + userId + ")");
+                                            param.setResult(null);
+                                            return;
+                                        }
+                                        if (lookup.status == LookupStatus.FOUND) {
+                                            XposedBridge.log(TAG + " blocked whole-user "
+                                                    + "resetAllModes (user=" + userId
+                                                    + ") because hidden package "
+                                                    + hiddenPackage + " is installed");
+                                            param.setResult(null);
+                                            return;
+                                        }
+                                    }
                                 }
                                 return;
                             }
