@@ -1695,10 +1695,10 @@ public class HiderModule implements IXposedHookLoadPackage {
     // resetAllModes(int userId, String packageName) resets every op for
     // the selected package. With a null packageName it resets all packages;
     // the Android 12 implementation also resets UID-level modes globally.
-    // Therefore, when the hidden list is non-empty, a non-root whole-user/
-    // all-package reset must be blocked as well, or it could undo a hidden
-    // package's protected AppOps modes. This intentionally blocks the broad
-    // reset operation rather than risking changes to hidden packages.
+    // Therefore, a non-root whole-user/all-package reset is blocked only
+    // when at least one hidden package is installed for the target user.
+    // Package lookup errors remain fail-closed; packages installed only for
+    // other users do not unnecessarily block this user's reset.
     // ---------------------------------------------------------------------
 
     private void hookAppOps(XC_LoadPackage.LoadPackageParam lpparam, Set<String> hidden) {
@@ -1754,13 +1754,37 @@ public class HiderModule implements IXposedHookLoadPackage {
                             }
 
                             if (packageName == null) {
-                                if (isReset && !hidden.isEmpty()) {
+                                if (isReset) {
                                     Integer userId = firstIntArg(param.args);
-                                    XposedBridge.log(TAG + " blocked whole-user resetAllModes"
-                                            + " (user=" + userId + ", all packages) from uid="
-                                            + Binder.getCallingUid()
-                                            + " because the hidden list is non-empty");
-                                    param.setResult(null);
+                                    if (userId == null) {
+                                        throw new IllegalStateException(
+                                                "resetAllModes userId argument is unavailable");
+                                    }
+
+                                    // A whole-user reset only needs protection when at least
+                                    // one hidden package is installed for this specific user.
+                                    // A genuine lookup failure remains fail-closed.
+                                    for (String hiddenPackage : hidden) {
+                                        if (hiddenPackage == null) continue;
+                                        PackageUidLookup lookup =
+                                                resolvePackageUid(hiddenPackage, userId);
+                                        if (lookup.status == LookupStatus.QUERY_ERROR) {
+                                            XposedBridge.log(TAG + " blocked whole-user "
+                                                    + "resetAllModes because hidden-package "
+                                                    + "lookup failed for " + hiddenPackage
+                                                    + " (user=" + userId + ")");
+                                            param.setResult(null);
+                                            return;
+                                        }
+                                        if (lookup.status == LookupStatus.FOUND) {
+                                            XposedBridge.log(TAG + " blocked whole-user "
+                                                    + "resetAllModes (user=" + userId
+                                                    + ") because hidden package "
+                                                    + hiddenPackage + " is installed");
+                                            param.setResult(null);
+                                            return;
+                                        }
+                                    }
                                 }
                                 return;
                             }
