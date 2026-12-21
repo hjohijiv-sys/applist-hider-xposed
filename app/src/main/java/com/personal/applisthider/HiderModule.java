@@ -159,6 +159,7 @@ public class HiderModule implements IXposedHookLoadPackage {
         HiddenListStore.ensureFileExists("system_server");
 
         HiddenListStore.reload("system_server");
+        HookStatusStore.beginBoot();
         XposedBridge.log(TAG + " loaded; " + HiddenListStore.live.size()
                 + " package(s) in hidden list");
 
@@ -462,6 +463,7 @@ public class HiderModule implements IXposedHookLoadPackage {
      */
     private void hookAppsFilter(XC_LoadPackage.LoadPackageParam lpparam,
                                 Set<String> hidden) {
+        HookStatusStore.begin("AppsFilter");
         try {
             Class<?> cls = XposedHelpers.findClass(
                     "com.android.server.pm.AppsFilter", lpparam.classLoader);
@@ -511,11 +513,13 @@ public class HiderModule implements IXposedHookLoadPackage {
                 });
                 count++;
             }
+            HookStatusStore.record("AppsFilter", count > 0, "shouldFilterApplication hooks=" + count);
             XposedBridge.log(TAG + " AppsFilter hooks installed: " + count);
             if (count == 0) {
                 XposedBridge.log(TAG + " WARNING: shouldFilterApplication not found");
             }
         } catch (Throwable t) {
+            HookStatusStore.record("AppsFilter", false, "installation error: " + t.getClass().getSimpleName());
             XposedBridge.log(TAG + " failed to hook AppsFilter: " + t);
         }
     }
@@ -551,6 +555,7 @@ public class HiderModule implements IXposedHookLoadPackage {
 
     private void hookComputerEngine(XC_LoadPackage.LoadPackageParam lpparam,
                                     Set<String> hidden) {
+        HookStatusStore.begin("ComputerEngine");
         Class<?> cls = null;
         String[] candidates = {
                 "com.android.server.pm.PackageManagerService$ComputerEngine",
@@ -564,6 +569,7 @@ public class HiderModule implements IXposedHookLoadPackage {
             } catch (Throwable ignored) { }
         }
         if (cls == null) {
+            HookStatusStore.record("ComputerEngine", false, "class not found");
             XposedBridge.log(TAG + " ERROR: ComputerEngine class not found");
             return;
         }
@@ -572,6 +578,8 @@ public class HiderModule implements IXposedHookLoadPackage {
         int lookupCount = hookLookupMethods(cls, hidden);
         int resolveCount = hookResolveInfoMethods(cls, hidden);
         int uidCount = hookPackagesForUidMethods(cls, hidden);
+        HookStatusStore.record("ComputerEngine", listCount + lookupCount + resolveCount + uidCount > 0,
+                "lists=" + listCount + ", lookups=" + lookupCount + ", activities=" + resolveCount + ", uidPackages=" + uidCount);
         XposedBridge.log(TAG + " ComputerEngine hooks: lists=" + listCount
                 + ", lookups=" + lookupCount + ", activities=" + resolveCount
                 + ", uidPackages=" + uidCount);
@@ -760,6 +768,7 @@ public class HiderModule implements IXposedHookLoadPackage {
      */
     private void hookActivityManagerService(XC_LoadPackage.LoadPackageParam lpparam,
                                             Set<String> hidden) {
+        HookStatusStore.begin("ActivityManagerService");
         try {
             Class<?> cls = XposedHelpers.findClass(
                     "com.android.server.am.ActivityManagerService", lpparam.classLoader);
@@ -798,12 +807,14 @@ public class HiderModule implements IXposedHookLoadPackage {
                 });
                 count++;
             }
+            HookStatusStore.record("ActivityManagerService", count > 0, "stop/kill hooks=" + count);
             XposedBridge.log(TAG + " ActivityManagerService hooks: stop/kill=" + count);
             if (count == 0) {
                 XposedBridge.log(TAG
                         + " WARNING: forceStopPackage/killBackgroundProcesses not found");
             }
         } catch (Throwable t) {
+            HookStatusStore.record("ActivityManagerService", false, "installation error: " + t.getClass().getSimpleName());
             XposedBridge.log(TAG + " failed to hook ActivityManagerService: " + t);
         }
     }
@@ -1721,6 +1732,7 @@ public class HiderModule implements IXposedHookLoadPackage {
     // ---------------------------------------------------------------------
 
     private void hookAppOps(XC_LoadPackage.LoadPackageParam lpparam, Set<String> hidden) {
+        HookStatusStore.begin("AppOpsService");
         try {
             Class<?> cls = XposedHelpers.findClass(
                     "com.android.server.appop.AppOpsService", lpparam.classLoader);
@@ -1821,6 +1833,7 @@ public class HiderModule implements IXposedHookLoadPackage {
                 });
                 count++;
             }
+            HookStatusStore.record("AppOpsService", count > 0, "setMode/setUidMode/resetAllModes hooks=" + count);
             XposedBridge.log(TAG + " AppOpsService hooks: setMode/setUidMode/resetAllModes="
                     + count);
             if (count == 0) {
