@@ -1581,7 +1581,7 @@ public class HiderModule implements IXposedHookLoadPackage {
                                 // the op code) — using the first int resolved the
                                 // wrong thing (or nothing) and never matched a hidden
                                 // package's uid.
-                                Integer uid = secondIntArg(param.args);
+                                Integer uid = intArg(param.args, 1);
                                 HiddenPackageLookup lookup = uid == null
                                         ? new HiddenPackageLookup(LookupStatus.QUERY_ERROR, null)
                                         : firstHiddenPackageForUid(uid, hidden);
@@ -1596,7 +1596,7 @@ public class HiderModule implements IXposedHookLoadPackage {
 
                             if (packageName == null) {
                                 if (isReset) {
-                                    Integer userId = firstIntArg(param.args);
+                                    Integer userId = intArg(param.args, 0);
                                     if (userId == null) {
                                         throw new IllegalStateException(
                                                 "resetAllModes userId argument is unavailable");
@@ -1665,36 +1665,26 @@ public class HiderModule implements IXposedHookLoadPackage {
         return null;
     }
 
-    private static Integer firstIntArg(Object[] args) {
-        for (Object arg : args) {
-            if (arg instanceof Integer) return (Integer) arg;
-        }
-        return null;
-    }
-
     /**
-     * Returns the SECOND Integer argument found (by position in the args
-     * array), or null if there isn't one. Needed for signatures where the
-     * leading int is something other than the uid/appId we actually want
-     * (e.g. setUidMode(code, uid, mode) — code comes first).
+     * Returns the Integer at the requested position among Integer arguments.
+     * Non-negative indexes count from the beginning (0 = first); -1 selects
+     * the last Integer. Returns null when the requested position is absent.
      */
-    private static Integer lastIntArg(Object[] args) {
-        Integer result = null;
-        for (Object arg : args) {
-            if (arg instanceof Integer) result = (Integer) arg;
+    private static Integer intArg(Object[] args, int index) {
+        if (args == null) return null;
+        if (index == -1) {
+            Integer result = null;
+            for (Object arg : args) {
+                if (arg instanceof Integer) result = (Integer) arg;
+            }
+            return result;
         }
-        return result;
-    }
-
-    private static Integer secondIntArg(Object[] args) {
-        boolean sawFirst = false;
+        if (index < 0) return null;
+        int current = 0;
         for (Object arg : args) {
             if (!(arg instanceof Integer)) continue;
-            if (!sawFirst) {
-                sawFirst = true;
-                continue;
-            }
-            return (Integer) arg;
+            if (current == index) return (Integer) arg;
+            current++;
         }
         return null;
     }
@@ -1750,7 +1740,7 @@ public class HiderModule implements IXposedHookLoadPackage {
                             if (Binder.getCallingUid() == 0) return; // root allowed
 
                             boolean protectsHiddenPackage = hidden.contains(packageName);
-                            Integer userId = lastIntArg(param.args);
+                            Integer userId = intArg(param.args, -1);
                             boolean lookupFailed = false;
                             if (!protectsHiddenPackage) {
                                 if (userId == null) {
