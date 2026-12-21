@@ -841,13 +841,6 @@ public class HiderModule implements IXposedHookLoadPackage {
             Class<?> cls = XposedHelpers.findClass(
                     "com.android.server.wm.ActivityTaskManagerService", lpparam.classLoader);
             int count = 0;
-            boolean forceUnsupportedKillUidSignature =
-                    isUnsupportedKillUidSignatureTestEnabled();
-            if (forceUnsupportedKillUidSignature) {
-                XposedBridge.log(TAG + " WARNING: TEST MODE forcing killUid signatures "
-                        + "to unsupported; non-root calls will fail closed");
-            }
-
             for (Method method : cls.getDeclaredMethods()) {
                 if (!"getRecentTasks".equals(method.getName())) continue;
 
@@ -1241,6 +1234,12 @@ public class HiderModule implements IXposedHookLoadPackage {
             Class<?> cls = XposedHelpers.findClass(
                     "com.android.server.am.ActivityManagerService", lpparam.classLoader);
             int count = 0;
+            boolean forceUnsupportedKillUidSignature =
+                    isUnsupportedKillUidSignatureTestEnabled();
+            if (forceUnsupportedKillUidSignature) {
+                XposedBridge.log(TAG + " WARNING: TEST MODE forcing killUid signatures "
+                        + "to unsupported; non-root calls will fail closed");
+            }
 
             for (Method method : cls.getDeclaredMethods()) {
                 String name = method.getName();
