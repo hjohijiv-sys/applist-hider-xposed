@@ -1106,6 +1106,19 @@ public class HiderModule implements IXposedHookLoadPackage {
                 boolean isKillDependents = "killPackageDependents".equals(name);
                 if (!isKillUid && !isKillDependents) continue;
 
+                // Only resolve UID arguments for the verified Android 12 signature.
+                Class<?>[] parameterTypes = method.getParameterTypes();
+                boolean supportedKillUidSignature = !isKillUid
+                        || (parameterTypes.length == 3
+                        && parameterTypes[0] == int.class
+                        && parameterTypes[1] == int.class
+                        && parameterTypes[2] == String.class);
+                if (isKillUid && !supportedKillUidSignature) {
+                    XposedBridge.log(TAG + " WARNING: unsupported " + name
+                            + " signature; non-root calls will fail closed: "
+                            + method.toGenericString());
+                }
+
                 XposedBridge.hookMethod(method, new XC_MethodHook() {
                     @Override
                     protected void beforeHookedMethod(MethodHookParam param) {
@@ -1113,27 +1126,34 @@ public class HiderModule implements IXposedHookLoadPackage {
                             if (Binder.getCallingUid() == 0) return; // root allowed
 
                             if (isKillUid) {
+                                if (!supportedKillUidSignature) {
+                                    XposedBridge.log(TAG + " blocked " + name
+                                            + " because its signature is unsupported: "
+                                            + method.toGenericString()
+                                            + " (caller=" + Binder.getCallingUid() + ")");
+                                    setEnforcementBlockedResult(param);
+                                    return;
+                                }
+
+                                // Reflection validated the exact parameter order above.
+                                // Never infer appId/userId from arbitrary Integer arguments.
+                                if (param.args.length != 3
+                                        || !(param.args[0] instanceof Integer)
+                                        || !(param.args[1] instanceof Integer)
+                                        || !(param.args[2] instanceof String)) {
+                                    throw new IllegalStateException(
+                                            "killUid runtime arguments do not match "
+                                                    + "validated (int, int, String) signature");
+                                }
+                                int appId = (Integer) param.args[0];
+                                int userId = (Integer) param.args[1];
                                 // Android 12 killUid(appId, userId, reason) removes every
                                 // process under the UID. If that UID contains a hidden
                                 // package, let ProcessList decide process-by-process:
                                 // hidden-only processes may die; visible-only and mixed
                                 // processes must survive.
-                                Integer appId = null;
-                                Integer userId = null;
-                                for (Object arg : param.args) {
-                                    if (!(arg instanceof Integer)) continue;
-                                    if (appId == null) appId = (Integer) arg;
-                                    else {
-                                        userId = (Integer) arg;
-                                        break;
-                                    }
-                                }
-                                Integer uid = appId == null ? null
-                                        : (userId == null ? appId
-                                                : userId * PER_USER_RANGE + appId);
-                                HiddenPackageLookup lookup = uid == null
-                                        ? new HiddenPackageLookup(LookupStatus.QUERY_ERROR, null)
-                                        : firstHiddenPackageForUid(uid, hidden);
+                                int uid = userId * PER_USER_RANGE + appId;
+                                HiddenPackageLookup lookup = firstHiddenPackageForUid(uid, hidden);
                                 if (lookup.status == LookupStatus.QUERY_ERROR) {
                                     XposedBridge.log(TAG + " blocked killUid because package "
                                             + "lookup failed for uid=" + uid);
