@@ -56,6 +56,7 @@ public class HiderModule implements IXposedHookLoadPackage {
     private static final AtomicBoolean loggedNullAppsFilterUid = new AtomicBoolean(false);
     private static final AtomicBoolean loggedIsolatedResolveError = new AtomicBoolean(false);
     private static final AtomicBoolean loggedSystemContextError = new AtomicBoolean(false);
+    private static final AtomicBoolean loggedSystemUiIdentityError = new AtomicBoolean(false);
     private static final AtomicBoolean loggedUidPackageResolveError = new AtomicBoolean(false);
 
     private enum LookupStatus { FOUND, NOT_FOUND, QUERY_ERROR }
@@ -364,13 +365,36 @@ public class HiderModule implements IXposedHookLoadPackage {
             return ownerUid.equals(targetUid);
         }
 
-        if (processNameIs(callingPid, SYSTEMUI_PACKAGE)) {
+        if (isSystemUiCaller(callingPid, callingUid)) {
             return true;
         }
 
         // Compare full UIDs so identical appIds in different users
         // cannot grant each other the self-visibility exemption.
         return targetUid != null && targetUid == callingUid;
+    }
+
+    /**
+     * SystemUI is exempt only when both the Binder caller UID and process name
+     * match the real SystemUI package for that Android user. Process names are
+     * self-declared and therefore cannot establish caller identity on their own.
+     *
+     * A failed package lookup denies only the exemption; normal caller handling
+     * continues. This avoids granting visibility on an ambiguous identity.
+     */
+    private static boolean isSystemUiCaller(int callingPid, int callingUid) {
+        int userId = callingUid / PER_USER_RANGE;
+        PackageUidLookup lookup = resolvePackageUid(SYSTEMUI_PACKAGE, userId);
+        if (lookup.status != LookupStatus.FOUND || lookup.uid == null) {
+            if (loggedSystemUiIdentityError.compareAndSet(false, true)) {
+                XposedBridge.log(TAG + " SystemUI exemption unavailable: package UID "
+                        + "lookup failed for user=" + userId + " status=" + lookup.status);
+            }
+            return false;
+        }
+
+        return lookup.uid == callingUid
+                && processNameIs(callingPid, SYSTEMUI_PACKAGE);
     }
 
     private static Integer extractUid(Object obj) {
