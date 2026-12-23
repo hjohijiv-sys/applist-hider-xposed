@@ -94,6 +94,9 @@ public class HiderModule implements IXposedHookLoadPackage {
     /** Cached local PackageManagerService Binder, used for its isolated-owner map. */
     private static volatile Object packageManagerService;
 
+    /** Cached local ActivityManagerService, used for shared-UID process validation. */
+    private static volatile Object activityManagerService;
+
     /** Cached system_server Context, used to send the uninstall-failure IntentSender. */
     private static volatile Context systemContext;
 
@@ -1063,12 +1066,19 @@ public class HiderModule implements IXposedHookLoadPackage {
                 XposedBridge.hookMethod(method, new XC_MethodHook() {
                     @Override
                     protected void beforeHookedMethod(MethodHookParam param) {
-                        String packageName = param.args.length > 0
-                                && param.args[0] instanceof String
-                                ? (String) param.args[0] : null;
                         try {
+                            String packageName = (String) param.args[0];
                             if (packageName == null || !hidden.contains(packageName)) return;
                             if (Binder.getCallingUid() == 0) return; // root allowed
+
+                            Integer targetUserId = lastIntArg(param.args);
+                            if (targetUserId != null
+                                    && isSelfCallerForPackage(packageName, targetUserId)) {
+                                XposedBridge.log(TAG + " allowed self clearApplicationUserData for "
+                                        + packageName + " (uid=" + Binder.getCallingUid()
+                                        + ", user=" + targetUserId + ")");
+                                return;
+                            }
 
                             XposedBridge.log(TAG + " blocked clearApplicationUserData of "
                                     + packageName + " from uid=" + Binder.getCallingUid());
@@ -1079,9 +1089,6 @@ public class HiderModule implements IXposedHookLoadPackage {
                             XposedBridge.log(TAG + " clearApplicationUserData enforcement check "
                                     + "failed; blocking: " + t);
                             setEnforcementBlockedResult(param);
-                            if (packageName != null) {
-                                notifyClearUserDataFailure(param.args, packageName);
-                            }
                         }
                     }
                 });
@@ -1455,6 +1462,123 @@ public class HiderModule implements IXposedHookLoadPackage {
             return new PackageUidLookup(LookupStatus.QUERY_ERROR, null);
         } finally {
             Binder.restoreCallingIdentity(token);
+        }
+    }
+
+    private static boolean isSelfCallerForPackage(String packageName, int userId) {
+        final int callingUid = Binder.getCallingUid();
+        final int callingPid = Binder.getCallingPid();
+        if (packageName == null || userId < 0 || callingPid <= 0) return false;
+
+        PackageUidLookup targetLookup = resolvePackageUid(packageName, userId);
+        if (targetLookup.status != LookupStatus.FOUND || targetLookup.uid == null
+                || targetLookup.uid != callingUid) {
+            XposedBridge.log(TAG + " self-management denied for " + packageName
+                    + ": target UID mismatch/unavailable (callerUid=" + callingUid
+                    + ", user=" + userId + ", lookup=" + targetLookup.status + ")");
+            return false;
+        }
+
+        PackageNamesLookup packagesLookup = resolvePackagesForUid(callingUid);
+        if (packagesLookup.status != LookupStatus.FOUND
+                || packagesLookup.packageNames == null) {
+            XposedBridge.log(TAG + " self-management denied for " + packageName
+                    + ": shared-UID package lookup failed (uid=" + callingUid
+                    + ", status=" + packagesLookup.status + ")");
+            return false;
+        }
+
+        boolean targetPresent = false;
+        for (String name : packagesLookup.packageNames) {
+            if (packageName.equals(name)) targetPresent = true;
+        }
+        if (!targetPresent) {
+            XposedBridge.log(TAG + " self-management denied for " + packageName
+                    + ": target absent from UID package list (uid=" + callingUid + ")");
+            return false;
+        }
+
+        if (packagesLookup.packageNames.length == 1) {
+            return true;
+        }
+
+        return isExclusiveSharedUidProcess(packageName, callingUid, callingPid,
+                packagesLookup.packageNames);
+    }
+
+    /**
+     * Android 12 AMS validation for a caller whose UID belongs to multiple
+     * packages. mPidsSelfLocked maps the captured Binder PID to ProcessRecord;
+     * mProcLock protects process metadata including instrumentation/deps.
+     */
+    private static boolean isExclusiveSharedUidProcess(
+            String targetPackage, int callingUid, int callingPid, String[] sharedPackages) {
+        try {
+            Object ams = getActivityManagerService();
+            if (ams == null) return false;
+
+            Object pidMap = XposedHelpers.getObjectField(ams, "mPidsSelfLocked");
+            Object processRecord;
+            synchronized (pidMap) {
+                processRecord = XposedHelpers.callMethod(pidMap, "get", callingPid);
+            }
+            if (processRecord == null) return false;
+
+            int processUid = XposedHelpers.getIntField(processRecord, "uid");
+            boolean isolated = XposedHelpers.getBooleanField(processRecord, "isolated");
+            Object info = XposedHelpers.getObjectField(processRecord, "info");
+            String primaryPackage = (String) XposedHelpers.getObjectField(info, "packageName");
+            if (processUid != callingUid || isolated
+                    || !targetPackage.equals(primaryPackage)) {
+                return false;
+            }
+
+            Object procLock = XposedHelpers.getObjectField(ams, "mProcLock");
+            synchronized (procLock) {
+                if (XposedHelpers.callMethod(
+                        processRecord, "getActiveInstrumentation") != null) {
+                    return false;
+                }
+
+                Object packageList = XposedHelpers.callMethod(processRecord, "getPkgList");
+                Object packageNames = XposedHelpers.callMethod(packageList, "getPackageList");
+                if (!(packageNames instanceof String[])) return false;
+                String[] processPackages = (String[]) packageNames;
+                if (processPackages.length != 1
+                        || !targetPackage.equals(processPackages[0])) {
+                    return false;
+                }
+
+                Object dependencies = XposedHelpers.callMethod(processRecord, "getPkgDeps");
+                if (dependencies != null) {
+                    for (String sharedPackage : sharedPackages) {
+                        if (sharedPackage == null || targetPackage.equals(sharedPackage)) continue;
+                        Object contains = XposedHelpers.callMethod(
+                                dependencies, "contains", sharedPackage);
+                        if (Boolean.TRUE.equals(contains)) return false;
+                    }
+                }
+            }
+            return true;
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + " shared-UID process validation failed closed for "
+                    + targetPackage + " (uid=" + callingUid + ", pid=" + callingPid + "): " + t);
+            return false;
+        }
+    }
+
+    /** ActivityManager.getService() resolves to the local AMS Binder in system_server. */
+    private static Object getActivityManagerService() {
+        if (activityManagerService != null) return activityManagerService;
+        try {
+            Class<?> activityManagerClass = Class.forName("android.app.ActivityManager");
+            Object service = XposedHelpers.callStaticMethod(activityManagerClass, "getService");
+            if (service == null) return null;
+            activityManagerService = service;
+            return service;
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + " unable to resolve local ActivityManagerService: " + t);
+            return null;
         }
     }
 
@@ -1904,7 +2028,7 @@ public class HiderModule implements IXposedHookLoadPackage {
             Class<?> cls = XposedHelpers.findClass(
                     "com.android.server.pm.PackageManagerService", lpparam.classLoader);
             int count = 0;
-            int suspendCount = 0;
+            int enabledCount = 0, componentCount = 0, suspendCount = 0, hiddenCount = 0;
 
             for (Method method : cls.getDeclaredMethods()) {
                 String name = method.getName();
@@ -1926,6 +2050,30 @@ public class HiderModule implements IXposedHookLoadPackage {
                         String[] originalPackages = null;
                         try {
                             if (Binder.getCallingUid() == 0) return; // root allowed
+
+                            if (isAppEnabled || isComponentEnabled) {
+                                String targetPackage = null;
+                                if (isComponentEnabled) {
+                                    for (Object arg : param.args) {
+                                        if (arg instanceof ComponentName) {
+                                            targetPackage = ((ComponentName) arg).getPackageName();
+                                            break;
+                                        }
+                                    }
+                                } else {
+                                    targetPackage = firstStringArg(param.args);
+                                }
+
+                                Integer targetUserId = lastIntArg(param.args);
+                                if (targetPackage != null && targetUserId != null
+                                        && hidden.contains(targetPackage)
+                                        && isSelfCallerForPackage(targetPackage, targetUserId)) {
+                                    XposedBridge.log(TAG + " allowed self " + name + " for "
+                                            + targetPackage + " (uid=" + Binder.getCallingUid()
+                                            + ", user=" + targetUserId + ")");
+                                    return;
+                                }
+                            }
 
                             if (isSuspended) {
                                 String[] packages = (String[]) param.args[0];
@@ -2037,7 +2185,10 @@ public class HiderModule implements IXposedHookLoadPackage {
                     }
                 });
                 count++;
+                if (isAppEnabled) enabledCount++;
+                if (isComponentEnabled) componentCount++;
                 if (isSuspended) suspendCount++;
+                if (isHiddenSetting) hiddenCount++;
             }
             XposedBridge.log(TAG + " PackageManagerService hooks: enable/suspend/hidden="
                     + count + " (suspend=" + suspendCount + ")");
@@ -2048,6 +2199,12 @@ public class HiderModule implements IXposedHookLoadPackage {
         } catch (Throwable t) {
             XposedBridge.log(TAG + " failed to hook enable/suspend/hidden setters: " + t);
         }
+    }
+
+    private static Integer lastIntArg(Object[] args) {
+        Integer result = null;
+        for (Object arg : args) if (arg instanceof Integer) result = (Integer) arg;
+        return result;
     }
 
     private int hookListMethods(Class<?> cls, Set<String> hidden) {
