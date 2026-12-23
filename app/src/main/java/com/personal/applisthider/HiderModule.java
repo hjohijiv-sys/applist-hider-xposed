@@ -1268,6 +1268,15 @@ public class HiderModule implements IXposedHookLoadPackage {
                             if (packageName == null || !isEnforcementHiddenPackage(packageName, hidden)) return;
                             if (Binder.getCallingUid() == 0) return; // root allowed
 
+                            Integer targetUserId = lastIntArg(param.args);
+                            if (targetUserId != null
+                                    && isSelfCallerForPackage(packageName, targetUserId)) {
+                                XposedBridge.log(TAG + " allowed self clearApplicationUserData for "
+                                        + packageName + " (uid=" + Binder.getCallingUid()
+                                        + ", user=" + targetUserId + ")");
+                                return;
+                            }
+
                             XposedBridge.log(TAG + " blocked clearApplicationUserData of "
                                     + packageName + " from uid=" + Binder.getCallingUid());
                             // Return failure before invoking the observer callback.
@@ -1741,6 +1750,26 @@ public class HiderModule implements IXposedHookLoadPackage {
         }
     }
 
+    /**
+     * Allows a hidden package to manage only itself for the exact Android user
+     * targeted by the operation. The full per-user UID is resolved from the
+     * installed ApplicationInfo and compared with Binder's full calling UID.
+     * A missing/ambiguous user or failed lookup never grants the exemption.
+     */
+    private static boolean isSelfCallerForPackage(String packageName, int userId) {
+        if (packageName == null || userId < 0) return false;
+
+        int callingUid = Binder.getCallingUid();
+        PackageUidLookup lookup = resolvePackageUid(packageName, userId);
+        if (lookup.status != LookupStatus.FOUND || lookup.uid == null) {
+            XposedBridge.log(TAG + " self-management exemption unavailable for "
+                    + packageName + " (user=" + userId + ", lookup=" + lookup.status + ")");
+            return false;
+        }
+
+        return lookup.uid == callingUid;
+    }
+
     private static boolean isPackageNotFoundException(Throwable error) {
         for (Throwable current = error; current != null; current = current.getCause()) {
             if (current instanceof android.content.pm.PackageManager.NameNotFoundException) {
@@ -2208,7 +2237,9 @@ public class HiderModule implements IXposedHookLoadPackage {
     }
 
     // ---------------------------------------------------------------------
-    // Disable / suspend / hide-from-PM. Android 12 on the target device
+    // Disable / suspend / hide-from-PM. The target app may manage its own
+    // enabled state/components for the matching user; suspension and
+    // hide-from-PM remain root-only. Android 12 on the target device
     // exposes setPackagesSuspendedAsUser(String[], ..., int), not the
     // setPackagesSuspended name used by earlier code. The String[] result
     // lists packages that failed; when skipping the call, return all names.
@@ -2244,6 +2275,30 @@ public class HiderModule implements IXposedHookLoadPackage {
                         try {
                             maybeInjectFailClosedTest(param);
                             if (Binder.getCallingUid() == 0) return; // root allowed
+
+                            if (isAppEnabled || isComponentEnabled) {
+                                String targetPackage = null;
+                                if (isComponentEnabled) {
+                                    for (Object arg : param.args) {
+                                        if (arg instanceof ComponentName) {
+                                            targetPackage = ((ComponentName) arg).getPackageName();
+                                            break;
+                                        }
+                                    }
+                                } else {
+                                    targetPackage = firstStringArg(param.args);
+                                }
+
+                                Integer targetUserId = lastIntArg(param.args);
+                                if (targetPackage != null && targetUserId != null
+                                        && isEnforcementHiddenPackage(targetPackage, hidden)
+                                        && isSelfCallerForPackage(targetPackage, targetUserId)) {
+                                    XposedBridge.log(TAG + " allowed self " + name + " for "
+                                            + targetPackage + " (uid=" + Binder.getCallingUid()
+                                            + ", user=" + targetUserId + ")");
+                                    return;
+                                }
+                            }
 
                             if (isSuspended) {
                                 String[] packages = (String[]) param.args[0];
