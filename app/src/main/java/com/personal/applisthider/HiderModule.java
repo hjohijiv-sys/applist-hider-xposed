@@ -1066,8 +1066,10 @@ public class HiderModule implements IXposedHookLoadPackage {
                 XposedBridge.hookMethod(method, new XC_MethodHook() {
                     @Override
                     protected void beforeHookedMethod(MethodHookParam param) {
+                        String packageName = param.args.length > 0
+                                && param.args[0] instanceof String
+                                ? (String) param.args[0] : null;
                         try {
-                            String packageName = (String) param.args[0];
                             if (packageName == null || !hidden.contains(packageName)) return;
                             if (Binder.getCallingUid() == 0) return; // root allowed
 
@@ -1089,6 +1091,9 @@ public class HiderModule implements IXposedHookLoadPackage {
                             XposedBridge.log(TAG + " clearApplicationUserData enforcement check "
                                     + "failed; blocking: " + t);
                             setEnforcementBlockedResult(param);
+                            if (packageName != null) {
+                                notifyClearUserDataFailure(param.args, packageName);
+                            }
                         }
                     }
                 });
@@ -1103,13 +1108,6 @@ public class HiderModule implements IXposedHookLoadPackage {
         }
     }
 
-    /**
-     * Reports failure to whichever IPackageDataObserver-shaped argument was
-     * passed (matched structurally by calling onRemoveCompleted, same
-     * approach as notifyUninstallFailure), so the waiting caller (pm,
-     * Settings "Clear data" button) gets a prompt failure instead of hanging
-     * or silently believing the clear succeeded.
-     */
     private static void notifyClearUserDataFailure(Object[] args, String packageName) {
         boolean sawObserverLike = false;
         for (Object arg : args) {
