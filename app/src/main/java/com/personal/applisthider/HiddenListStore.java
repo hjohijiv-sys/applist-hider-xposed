@@ -49,22 +49,48 @@ public final class HiddenListStore {
         return load("Activity");
     }
 
-    /**
-     * Re-reads the file. The active list changes only after a successful read.
-     * A successfully read empty file is valid and intentionally clears the list.
-     */
-    public static void reload(String caller) {
-        LoadResult result = readList(caller);
-        if (result.success) {
-            live = result.packages;
-            log(caller, "active hidden list updated: packages=" + live.size());
-        } else {
-            Log.e("AppListHider", "[" + caller
-                    + "] keeping previous active hidden list after read failure: packages="
-                    + live.size());
-        }
-    }
+    private static final int MAX_RELOAD_ATTEMPTS = 3;
+    private static final long RELOAD_RETRY_DELAY_MS = 500;
 
+    /**
+     * Loads the list with a bounded retry window for transient boot-time
+     * filesystem/SELinux races. A failed attempt never replaces the last
+     * known-good list, and status remains failed until a complete read succeeds.
+     */
+    public static boolean reload(String caller) {
+        for (int attempt = 1; attempt <= MAX_RELOAD_ATTEMPTS; attempt++) {
+            LoadResult result = readList(caller);
+            if (result.success) {
+                live = result.packages;
+                String detail = "loaded " + live.size() + " package(s)"
+                        + " (attempt " + attempt + "/" + MAX_RELOAD_ATTEMPTS + ")";
+                log(caller, "active hidden list updated: " + detail);
+                HookStatusStore.record("HiddenList", true, detail);
+                return true;
+            }
+
+            if (attempt < MAX_RELOAD_ATTEMPTS) {
+                log(caller, "hidden-list read failed on attempt " + attempt
+                        + "/" + MAX_RELOAD_ATTEMPTS + "; retrying in "
+                        + RELOAD_RETRY_DELAY_MS + " ms");
+                try {
+                    Thread.sleep(RELOAD_RETRY_DELAY_MS);
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    Log.e("AppListHider", "[" + caller
+                            + "] hidden-list retry interrupted", interrupted);
+                    break;
+                }
+            }
+        }
+
+        String detail = "read failed after " + MAX_RELOAD_ATTEMPTS
+                + " attempts; retaining last known-good list ("
+                + live.size() + " package(s))";
+        Log.e("AppListHider", "[" + caller + "] " + detail);
+        HookStatusStore.record("HiddenList", false, detail);
+        return false;
+    }
     /**
      * Creates the directory and the list file if either is missing, so a
      * fresh install/boot doesn't need a manual `su -c "mkdir/touch ..."`
