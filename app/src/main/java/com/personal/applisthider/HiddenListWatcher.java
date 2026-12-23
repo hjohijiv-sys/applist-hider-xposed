@@ -102,7 +102,12 @@ final class HiddenListWatcher {
     private static void reloadAndNotify() {
         try {
             Set<String> before = HiddenListStore.live;
-            HiddenListStore.reload("watcher");
+            boolean loaded = HiddenListStore.reload("watcher");
+            if (!loaded) {
+                XposedBridge.log(TAG + " watcher reload failed; retaining the last "
+                        + "known-good hidden list and skipping package notifications");
+                return;
+            }
             Set<String> after = HiddenListStore.live;
 
             Set<String> newlyHidden = new HashSet<>(after);
