@@ -14,6 +14,12 @@ public final class HookStatusStore {
     private static final String TAG = "AppListHider";
     private static final String PATH = "/data/system/applist-hider/hooks.status";
     private static final Map<String, Entry> entries = new LinkedHashMap<>();
+    private static final String[] REQUIRED_GROUPS = {
+        "AppsFilter", "ComputerEngine", "PackageManagerService",
+        "ActivityManagerService", "ActivityTaskManagerService", "Uninstall",
+        "ClearUserData", "KillExtras", "SharedUidKillProcessFiltering",
+        "AppOpsService", "RevokePermission", "EnableSuspendHidden"
+    };
     private static String bootId = "unknown";
     private static final class Entry {
         final boolean ok; final String detail;
@@ -24,11 +30,19 @@ public final class HookStatusStore {
     public static synchronized void beginBoot() {
         entries.clear();
         bootId = readBootId();
+        for (String group : REQUIRED_GROUPS) {
+            entries.put(group, new Entry(false, "installation not confirmed"));
+        }
         persist();
     }
     public static synchronized void begin(String name) {
         entries.put(name, new Entry(false, "installation not confirmed"));
         persist();
+    }
+    public static synchronized void recordCount(String name, int installed, int required,
+                                                 String detail) {
+        record(name, required > 0 && installed >= required,
+                detail + " (installed=" + installed + "/" + required + ")");
     }
     public static synchronized void record(String name, boolean ok, String detail) {
         entries.put(name, new Entry(ok, detail == null ? "" : detail.replace('\n', ' ')));
@@ -47,6 +61,7 @@ public final class HookStatusStore {
             if (parent != null && !parent.exists()) parent.mkdirs();
             try (FileWriter w = new FileWriter(temp, false)) {
                 w.write("bootId=" + bootId + "\n");
+                w.write("requiredGroups=" + REQUIRED_GROUPS.length + "\n");
                 for (Map.Entry<String, Entry> e : entries.entrySet()) {
                     w.write(e.getKey() + "|" + (e.getValue().ok ? "OK" : "FAILED")
                             + "|" + e.getValue().detail.replace('|', '/') + "\n");

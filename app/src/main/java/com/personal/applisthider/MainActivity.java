@@ -50,11 +50,15 @@ public class MainActivity extends Activity {
 
         String[] lines = report.split("\\n");
         String boot = "unknown";
-        int ok = 0, failed = 0;
+        int ok = 0, failed = 0, requiredGroups = -1, entries = 0;
         StringBuilder details = new StringBuilder();
         for (String line : lines) {
             if (line.startsWith("bootId=")) boot = line.substring(7);
-            else if (line.contains("|")) {
+            else if (line.startsWith("requiredGroups=")) {
+                try { requiredGroups = Integer.parseInt(line.substring(15)); }
+                catch (Throwable ignored) { requiredGroups = -1; }
+            } else if (line.contains("|")) {
+                entries++;
                 String[] parts = line.split("\\|", 3);
                 if (parts.length >= 2) {
                     boolean good = "OK".equals(parts[1]);
@@ -70,12 +74,17 @@ public class MainActivity extends Activity {
         if ("unknown".equals(boot) || "unknown".equals(currentBoot) || !boot.equals(currentBoot)) {
             b.append("PROTECTION STATUS: UNKNOWN\n")
              .append("No valid report for the current boot. Ensure the module is enabled and reboot.");
-        } else if (ok == 4 && failed == 0) {
-            b.append("PROTECTION STATUS: ACTIVE\nAll tracked essential hook groups installed.");
+        } else if (requiredGroups > 0 && entries == requiredGroups
+                && ok == requiredGroups && failed == 0) {
+            b.append("PROTECTION STATUS: ACTIVE\nAll required enforcement hook groups installed.");
         } else if (ok == 0) {
             b.append("PROTECTION STATUS: COMPROMISED\nNo essential hook group was confirmed.");
         } else {
             b.append("PROTECTION STATUS: PARTIAL\nSome essential hook groups failed or are unconfirmed.");
+        }
+        if (requiredGroups <= 0 || entries != requiredGroups) {
+            b.append("\nStatus report incomplete: expected ")
+             .append(requiredGroups).append(" groups, found ").append(entries).append(".");
         }
         b.append("\nBoot ID: ").append(boot).append("\n\n").append(details);
         return b.append("\n\nEnable this module in Vector/LSPosed (scope: android) and reboot after changes.").toString();

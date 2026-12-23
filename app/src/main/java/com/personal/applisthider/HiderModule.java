@@ -604,7 +604,7 @@ public class HiderModule implements IXposedHookLoadPackage {
             int resolveCount = hookResolveInfoMethods(cls, hidden);
             int uidCount = hookPackagesForUidMethods(cls, hidden);
             HookStatusStore.record("ComputerEngine",
-                    listCount + lookupCount + resolveCount + uidCount > 0,
+                    listCount > 0 && lookupCount > 0 && resolveCount > 0 && uidCount > 0,
                     "lists=" + listCount + ", lookups=" + lookupCount
                             + ", activities=" + resolveCount + ", uidPackages=" + uidCount);
             XposedBridge.log(TAG + " ComputerEngine hooks: lists=" + listCount
@@ -623,6 +623,7 @@ public class HiderModule implements IXposedHookLoadPackage {
      */
     private void hookPackageManagerService(XC_LoadPackage.LoadPackageParam lpparam,
                                            Set<String> hidden) {
+        HookStatusStore.begin("PackageManagerService");
         try {
             Class<?> cls = XposedHelpers.findClass(
                     "com.android.server.pm.PackageManagerService", lpparam.classLoader);
@@ -660,9 +661,14 @@ public class HiderModule implements IXposedHookLoadPackage {
                     uidCount++;
                 }
             }
+            HookStatusStore.record("PackageManagerService",
+                    listCount > 0 && uidCount > 0,
+                    "applicationLists=" + listCount + ", uidPackages=" + uidCount);
             XposedBridge.log(TAG + " PackageManagerService hooks: applicationLists="
                     + listCount + ", uidPackages=" + uidCount);
         } catch (Throwable t) {
+            HookStatusStore.record("PackageManagerService", false,
+                    "installation error: " + t.getClass().getSimpleName());
             XposedBridge.log(TAG + " failed to hook PackageManagerService: " + t);
         }
     }
@@ -805,6 +811,8 @@ public class HiderModule implements IXposedHookLoadPackage {
             Class<?> cls = XposedHelpers.findClass(
                     "com.android.server.am.ActivityManagerService", lpparam.classLoader);
             int count = 0;
+            int forceStopCount = 0;
+            int killBackgroundCount = 0;
             String[] names = {"forceStopPackage", "killBackgroundProcesses"};
 
             for (Method method : cls.getDeclaredMethods()) {
@@ -838,8 +846,13 @@ public class HiderModule implements IXposedHookLoadPackage {
                     }
                 });
                 count++;
+                if ("forceStopPackage".equals(method.getName())) forceStopCount++;
+                if ("killBackgroundProcesses".equals(method.getName())) killBackgroundCount++;
             }
-            HookStatusStore.record("ActivityManagerService", count > 0, "stop/kill hooks=" + count);
+            HookStatusStore.record("ActivityManagerService",
+                    forceStopCount > 0 && killBackgroundCount > 0,
+                    "forceStopPackage=" + forceStopCount
+                            + ", killBackgroundProcesses=" + killBackgroundCount);
             XposedBridge.log(TAG + " ActivityManagerService hooks: stop/kill=" + count);
             if (count == 0) {
                 XposedBridge.log(TAG
@@ -882,6 +895,7 @@ public class HiderModule implements IXposedHookLoadPackage {
 
     private void hookActivityTaskManagerService(XC_LoadPackage.LoadPackageParam lpparam,
                                                 Set<String> hidden) {
+        HookStatusStore.begin("ActivityTaskManagerService");
         try {
             Class<?> cls = XposedHelpers.findClass(
                     "com.android.server.wm.ActivityTaskManagerService", lpparam.classLoader);
@@ -911,11 +925,15 @@ public class HiderModule implements IXposedHookLoadPackage {
                 });
                 count++;
             }
+            HookStatusStore.record("ActivityTaskManagerService", count > 0,
+                    "getRecentTasks hooks=" + count);
             XposedBridge.log(TAG + " ActivityTaskManagerService hooks: getRecentTasks=" + count);
             if (count == 0) {
                 XposedBridge.log(TAG + " WARNING: getRecentTasks (ParceledListSlice) not found");
             }
         } catch (Throwable t) {
+            HookStatusStore.record("ActivityTaskManagerService", false,
+                    "installation error: " + t.getClass().getSimpleName());
             XposedBridge.log(TAG + " failed to hook ActivityTaskManagerService: " + t);
         }
     }
@@ -1037,6 +1055,7 @@ public class HiderModule implements IXposedHookLoadPackage {
     // ---------------------------------------------------------------------
 
     private void hookUninstall(XC_LoadPackage.LoadPackageParam lpparam, Set<String> hidden) {
+        HookStatusStore.begin("Uninstall");
         String[] classes = {
                 "com.android.server.pm.PackageManagerService",
                 "com.android.server.pm.PackageInstallerService"
@@ -1088,6 +1107,8 @@ public class HiderModule implements IXposedHookLoadPackage {
             XposedBridge.log(TAG + " " + className + " uninstall hooks: " + count);
             totalCount += count;
         }
+        HookStatusStore.record("Uninstall", totalCount > 0,
+                "uninstall hooks=" + totalCount + " across candidate services");
         if (totalCount == 0) {
             XposedBridge.log(TAG + " WARNING: no uninstall method found to hook");
         }
@@ -1185,6 +1206,7 @@ public class HiderModule implements IXposedHookLoadPackage {
     // ---------------------------------------------------------------------
 
     private void hookClearUserData(XC_LoadPackage.LoadPackageParam lpparam, Set<String> hidden) {
+        HookStatusStore.begin("ClearUserData");
         try {
             Class<?> cls = XposedHelpers.findClass(
                     "com.android.server.am.ActivityManagerService", lpparam.classLoader);
@@ -1217,11 +1239,15 @@ public class HiderModule implements IXposedHookLoadPackage {
                 });
                 count++;
             }
+            HookStatusStore.record("ClearUserData", count > 0,
+                    "clearApplicationUserData hooks=" + count);
             XposedBridge.log(TAG + " ActivityManagerService hooks: clearUserData=" + count);
             if (count == 0) {
                 XposedBridge.log(TAG + " WARNING: clearApplicationUserData not found");
             }
         } catch (Throwable t) {
+            HookStatusStore.record("ClearUserData", false,
+                    "installation error: " + t.getClass().getSimpleName());
             XposedBridge.log(TAG + " failed to hook clearApplicationUserData: " + t);
         }
     }
@@ -1275,6 +1301,7 @@ public class HiderModule implements IXposedHookLoadPackage {
     }
 
     private void hookKillExtras(XC_LoadPackage.LoadPackageParam lpparam, Set<String> hidden) {
+        HookStatusStore.begin("KillExtras");
         try {
             Class<?> cls = XposedHelpers.findClass(
                     "com.android.server.am.ActivityManagerService", lpparam.classLoader);
@@ -1463,6 +1490,8 @@ public class HiderModule implements IXposedHookLoadPackage {
                 });
                 count++;
             }
+            HookStatusStore.record("KillExtras", count > 0,
+                    "killUid/killPackageDependents hooks=" + count);
             XposedBridge.log(TAG + " ActivityManagerService hooks: killUid/killPackageDependents="
                     + count);
             if (count == 0) {
@@ -1470,6 +1499,8 @@ public class HiderModule implements IXposedHookLoadPackage {
                         + " WARNING: killUid/killPackageDependents not found on this build");
             }
         } catch (Throwable t) {
+            HookStatusStore.record("KillExtras", false,
+                    "installation error: " + t.getClass().getSimpleName());
             XposedBridge.log(TAG + " failed to hook killUid/killPackageDependents: " + t);
         }
 
@@ -1483,6 +1514,7 @@ public class HiderModule implements IXposedHookLoadPackage {
      */
     private void hookSharedUidKillProcessFiltering(
             XC_LoadPackage.LoadPackageParam lpparam, Set<String> hidden) {
+        HookStatusStore.begin("SharedUidKillProcessFiltering");
         try {
             Class<?> processList = XposedHelpers.findClass(
                     "com.android.server.am.ProcessList", lpparam.classLoader);
@@ -1549,12 +1581,18 @@ public class HiderModule implements IXposedHookLoadPackage {
                 zygoteHooks++;
             }
 
+            HookStatusStore.record("SharedUidKillProcessFiltering",
+                    removeHooks > 0 && zygoteHooks > 0,
+                    "removeProcessLocked=" + removeHooks
+                            + ", killAppZygoteIfNeededLocked=" + zygoteHooks);
             XposedBridge.log(TAG + " shared-UID kill filters: removeProcessLocked="
                     + removeHooks + ", killAppZygoteIfNeededLocked=" + zygoteHooks);
             if (removeHooks == 0) {
                 XposedBridge.log(TAG + " WARNING: ProcessList.removeProcessLocked not found");
             }
         } catch (Throwable t) {
+            HookStatusStore.record("SharedUidKillProcessFiltering", false,
+                    "installation error: " + t.getClass().getSimpleName());
             XposedBridge.log(TAG + " failed to install shared-UID process filters: " + t);
         }
     }
@@ -1769,6 +1807,7 @@ public class HiderModule implements IXposedHookLoadPackage {
             Class<?> cls = XposedHelpers.findClass(
                     "com.android.server.appop.AppOpsService", lpparam.classLoader);
             int count = 0;
+            int setModeCount = 0, setUidModeCount = 0, resetCount = 0;
 
             for (Method method : cls.getDeclaredMethods()) {
                 String name = method.getName();
@@ -1869,8 +1908,14 @@ public class HiderModule implements IXposedHookLoadPackage {
                     }
                 });
                 count++;
+                if (isSetMode) setModeCount++;
+                if (isSetUidMode) setUidModeCount++;
+                if (isReset) resetCount++;
             }
-            HookStatusStore.record("AppOpsService", count > 0, "setMode/setUidMode/resetAllModes hooks=" + count);
+            HookStatusStore.record("AppOpsService",
+                    setModeCount > 0 && setUidModeCount > 0 && resetCount > 0,
+                    "setMode=" + setModeCount + ", setUidMode=" + setUidModeCount
+                            + ", resetAllModes=" + resetCount);
             XposedBridge.log(TAG + " AppOpsService hooks: setMode/setUidMode/resetAllModes="
                     + count);
             if (count == 0) {
@@ -2012,6 +2057,7 @@ public class HiderModule implements IXposedHookLoadPackage {
 
     private void hookRevokePermission(XC_LoadPackage.LoadPackageParam lpparam,
                                       Set<String> hidden) {
+        HookStatusStore.begin("RevokePermission");
         String[] classes = {
                 "com.android.server.pm.permission.PermissionManagerService",
                 "com.android.server.pm.permission.PermissionManagerServiceImpl",
@@ -2099,6 +2145,8 @@ public class HiderModule implements IXposedHookLoadPackage {
             }
             totalCount += count;
         }
+        HookStatusStore.record("RevokePermission", totalCount > 0,
+                "revokeRuntimePermission hooks=" + totalCount);
         if (totalCount == 0) {
             XposedBridge.log(TAG + " WARNING: revokeRuntimePermission not found on any"
                     + " of the candidate classes");
@@ -2114,6 +2162,7 @@ public class HiderModule implements IXposedHookLoadPackage {
 
     private void hookEnableSuspendHidden(XC_LoadPackage.LoadPackageParam lpparam,
                                          Set<String> hidden) {
+        HookStatusStore.begin("EnableSuspendHidden");
         try {
             Class<?> cls = XposedHelpers.findClass(
                     "com.android.server.pm.PackageManagerService", lpparam.classLoader);
@@ -2254,6 +2303,8 @@ public class HiderModule implements IXposedHookLoadPackage {
                 count++;
                 if (isSuspended) suspendCount++;
             }
+            HookStatusStore.record("EnableSuspendHidden", count > 0 && suspendCount > 0,
+                    "enable/suspend/hidden hooks=" + count + " (suspend=" + suspendCount + ")");
             XposedBridge.log(TAG + " PackageManagerService hooks: enable/suspend/hidden="
                     + count + " (suspend=" + suspendCount + ")");
             if (suspendCount == 0) {
@@ -2261,6 +2312,8 @@ public class HiderModule implements IXposedHookLoadPackage {
                         + "setPackagesSuspended(String[]) not found on this build");
             }
         } catch (Throwable t) {
+            HookStatusStore.record("EnableSuspendHidden", false,
+                    "installation error: " + t.getClass().getSimpleName());
             XposedBridge.log(TAG + " failed to hook enable/suspend/hidden setters: " + t);
         }
     }
