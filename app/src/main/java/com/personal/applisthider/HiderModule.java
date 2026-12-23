@@ -155,8 +155,8 @@ public class HiderModule implements IXposedHookLoadPackage {
         // and for HiddenListWatcher to watch without a manual mkdir/touch.
         HiddenListStore.ensureFileExists("system_server");
 
-        HiddenListStore.reload("system_server");
         HookStatusStore.beginBoot();
+        HiddenListStore.reload("system_server");
         XposedBridge.log(TAG + " loaded; " + HiddenListStore.live.size()
                 + " package(s) in hidden list");
 
