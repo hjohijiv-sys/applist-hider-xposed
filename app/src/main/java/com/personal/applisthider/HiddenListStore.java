@@ -65,8 +65,61 @@ public final class HiddenListStore {
      * @return true only when this invocation completed a successful read.
      */
     public static boolean reload(String caller) {
+        return reload(caller, 0);
+    }
+
+    /**
+     * Optional boot self-test. A root-created one-shot marker requests this
+     * test; simulated failures never touch the real hidden-list file.
+     */
+    public static void runBootRetrySelfTestIfRequested(boolean initialLoadSucceeded) {
+        File marker = new File("/data/system/applist-hider/reload-test.once");
+        if (!marker.isFile()) return;
+        if (!initialLoadSucceeded) {
+            log("system_server", "[ReloadSelfTest] skipped: initial real list load failed; marker retained");
+            return;
+        }
+        if (!marker.delete()) {
+            log("system_server", "[ReloadSelfTest] skipped: could not consume one-shot marker");
+            return;
+        }
+
+        Set<String> baseline = new HashSet<>(live);
+        log("system_server", "[ReloadSelfTest] START; real hidden.list will not be modified");
+
+        boolean retryPassed = reload("self-test-retry", 2) && live.equals(baseline);
+        log("system_server", "[ReloadSelfTest] retry-on-third-attempt="
+                + (retryPassed ? "PASS" : "FAIL"));
+
+        boolean preserved = !reload("self-test-persistent-failure", 3)
+                && live.equals(baseline);
+        log("system_server", "[ReloadSelfTest] preserve-last-known-good="
+                + (preserved ? "PASS" : "FAIL"));
+
+        boolean recovered = reload("self-test-recovery", 0) && live.equals(baseline);
+        log("system_server", "[ReloadSelfTest] recovery-after-failure="
+                + (recovered ? "PASS" : "FAIL"));
+
+        boolean passed = retryPassed && preserved && recovered;
+        if (passed) {
+            log("system_server", "[ReloadSelfTest] RESULT=PASS");
+        } else {
+            Log.e("AppListHider", "[system_server] [ReloadSelfTest] RESULT=FAIL"
+                    + " retry=" + retryPassed + " preserve=" + preserved
+                    + " recovery=" + recovered);
+        }
+    }
+
+    private static boolean reload(String caller, int simulatedFailures) {
         for (int attempt = 1; attempt <= MAX_RELOAD_ATTEMPTS; attempt++) {
-            LoadResult result = readList(caller);
+            LoadResult result;
+            if (attempt <= simulatedFailures) {
+                log(caller, "SIMULATED read failure on attempt " + attempt
+                        + "/" + MAX_RELOAD_ATTEMPTS);
+                result = new LoadResult(Collections.<String>emptySet(), false);
+            } else {
+                result = readList(caller);
+            }
             if (result.success) {
                 live = result.packages;
                 String detail = "loaded " + live.size() + " package(s)"
