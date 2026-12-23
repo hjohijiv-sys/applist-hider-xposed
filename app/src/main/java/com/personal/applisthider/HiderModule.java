@@ -1062,6 +1062,7 @@ public class HiderModule implements IXposedHookLoadPackage {
         };
         String[] methodNames = {"deletePackageVersioned", "deletePackage", "uninstall"};
 
+        int pmsCount = 0, installerCount = 0;
         int totalCount = 0;
         for (String className : classes) {
             Class<?> cls;
@@ -1103,12 +1104,15 @@ public class HiderModule implements IXposedHookLoadPackage {
                     }
                 });
                 count++;
+                if ("com.android.server.pm.PackageManagerService".equals(className)) pmsCount++;
+                if ("com.android.server.pm.PackageInstallerService".equals(className)) installerCount++;
             }
             XposedBridge.log(TAG + " " + className + " uninstall hooks: " + count);
             totalCount += count;
         }
-        HookStatusStore.record("Uninstall", totalCount > 0,
-                "uninstall hooks=" + totalCount + " across candidate services");
+        HookStatusStore.record("Uninstall", pmsCount > 0 && installerCount > 0,
+                "PackageManagerService=" + pmsCount
+                        + ", PackageInstallerService=" + installerCount);
         if (totalCount == 0) {
             XposedBridge.log(TAG + " WARNING: no uninstall method found to hook");
         }
@@ -1306,6 +1310,7 @@ public class HiderModule implements IXposedHookLoadPackage {
             Class<?> cls = XposedHelpers.findClass(
                     "com.android.server.am.ActivityManagerService", lpparam.classLoader);
             int count = 0;
+            int killUidCount = 0, permissionKillCount = 0, dependentsCount = 0;
             boolean forceUnsupportedKillUidSignature =
                     isUnsupportedKillUidSignatureTestEnabled();
             if (forceUnsupportedKillUidSignature) {
@@ -1489,9 +1494,14 @@ public class HiderModule implements IXposedHookLoadPackage {
                     }
                 });
                 count++;
+                if ("killUid".equals(name)) killUidCount++;
+                else if ("killUidForPermissionChange".equals(name)) permissionKillCount++;
+                else if (isKillDependents) dependentsCount++;
             }
-            HookStatusStore.record("KillExtras", count > 0,
-                    "killUid/killPackageDependents hooks=" + count);
+            HookStatusStore.record("KillExtras",
+                    killUidCount > 0 && permissionKillCount > 0 && dependentsCount > 0,
+                    "killUid=" + killUidCount + ", killUidForPermissionChange="
+                            + permissionKillCount + ", killPackageDependents=" + dependentsCount);
             XposedBridge.log(TAG + " ActivityManagerService hooks: killUid/killPackageDependents="
                     + count);
             if (count == 0) {
@@ -2065,6 +2075,7 @@ public class HiderModule implements IXposedHookLoadPackage {
         };
         String[] methodNames = {"revokeRuntimePermission", "revokeRuntimePermissionInternal"};
 
+        int revokeCount = 0, revokeInternalCount = 0;
         int totalCount = 0;
         for (String className : classes) {
             Class<?> cls;
@@ -2138,6 +2149,8 @@ public class HiderModule implements IXposedHookLoadPackage {
                     }
                 });
                 count++;
+                if ("revokeRuntimePermission".equals(method.getName())) revokeCount++;
+                if ("revokeRuntimePermissionInternal".equals(method.getName())) revokeInternalCount++;
             }
             if (count > 0) {
                 XposedBridge.log(TAG + " " + className + " hooks: revokeRuntimePermission="
@@ -2145,8 +2158,10 @@ public class HiderModule implements IXposedHookLoadPackage {
             }
             totalCount += count;
         }
-        HookStatusStore.record("RevokePermission", totalCount > 0,
-                "revokeRuntimePermission hooks=" + totalCount);
+        HookStatusStore.record("RevokePermission",
+                revokeCount > 0 && revokeInternalCount > 0,
+                "revokeRuntimePermission=" + revokeCount
+                        + ", revokeRuntimePermissionInternal=" + revokeInternalCount);
         if (totalCount == 0) {
             XposedBridge.log(TAG + " WARNING: revokeRuntimePermission not found on any"
                     + " of the candidate classes");
@@ -2167,7 +2182,7 @@ public class HiderModule implements IXposedHookLoadPackage {
             Class<?> cls = XposedHelpers.findClass(
                     "com.android.server.pm.PackageManagerService", lpparam.classLoader);
             int count = 0;
-            int suspendCount = 0;
+            int enabledCount = 0, componentCount = 0, suspendCount = 0, hiddenCount = 0;
 
             for (Method method : cls.getDeclaredMethods()) {
                 String name = method.getName();
@@ -2301,10 +2316,17 @@ public class HiderModule implements IXposedHookLoadPackage {
                     }
                 });
                 count++;
+                if (isAppEnabled) enabledCount++;
+                if (isComponentEnabled) componentCount++;
                 if (isSuspended) suspendCount++;
+                if (isHiddenSetting) hiddenCount++;
             }
-            HookStatusStore.record("EnableSuspendHidden", count > 0 && suspendCount > 0,
-                    "enable/suspend/hidden hooks=" + count + " (suspend=" + suspendCount + ")");
+            HookStatusStore.record("EnableSuspendHidden",
+                    enabledCount > 0 && componentCount > 0
+                            && suspendCount > 0 && hiddenCount > 0,
+                    "applicationEnabled=" + enabledCount + ", componentEnabled="
+                            + componentCount + ", suspended=" + suspendCount
+                            + ", applicationHidden=" + hiddenCount);
             XposedBridge.log(TAG + " PackageManagerService hooks: enable/suspend/hidden="
                     + count + " (suspend=" + suspendCount + ")");
             if (suspendCount == 0) {
