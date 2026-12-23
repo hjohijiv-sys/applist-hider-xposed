@@ -1,6 +1,10 @@
 buildscript {
     repositories {
         google()
+        // Google Cloud Storage mirror of Maven Central; keep Maven Central as fallback.
+        maven {
+            url 'https://maven-central.storage-download.googleapis.com/maven2/'
+        }
         mavenCentral()
     }
     dependencies {
@@ -11,6 +15,10 @@ buildscript {
 allprojects {
     repositories {
         google()
+        // Google Cloud Storage mirror of Maven Central; keep Maven Central as fallback.
+        maven {
+            url 'https://maven-central.storage-download.googleapis.com/maven2/'
+        }
         mavenCentral()
         maven {
             url 'https://api.xposed.info/'
