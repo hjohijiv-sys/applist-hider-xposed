@@ -1626,28 +1626,32 @@ public class HiderModule implements IXposedHookLoadPackage {
                                                 "resetAllModes userId argument is unavailable");
                                     }
 
-                                    // A whole-user reset only needs protection when at least
-                                    // one hidden package is installed for this specific user.
-                                    // A genuine lookup failure remains fail-closed.
-                                    for (String hiddenPackage : hidden) {
-                                        if (hiddenPackage == null) continue;
-                                        PackageUidLookup lookup =
-                                                resolvePackageUid(hiddenPackage, userId);
-                                        if (lookup.status == LookupStatus.QUERY_ERROR) {
-                                            XposedBridge.log(TAG + " blocked whole-user "
-                                                    + "resetAllModes because hidden-package "
-                                                    + "lookup failed for " + hiddenPackage
-                                                    + " (user=" + userId + ")");
-                                            param.setResult(null);
-                                            return;
-                                        }
-                                        if (lookup.status == LookupStatus.FOUND) {
-                                            XposedBridge.log(TAG + " blocked whole-user "
-                                                    + "resetAllModes (user=" + userId
-                                                    + ") because hidden package "
-                                                    + hiddenPackage + " is installed");
-                                            param.setResult(null);
-                                            return;
+                                    // Resolve special selectors before per-user package checks.
+                                    // Any unresolved/invalid selector fails closed in the outer catch.
+                                    int[] targetUsers = resolveAppOpsResetUserIds(userId);
+                                    for (int targetUser : targetUsers) {
+                                        for (String hiddenPackage : hidden) {
+                                            if (hiddenPackage == null) continue;
+                                            PackageUidLookup lookup =
+                                                    resolvePackageUid(hiddenPackage, targetUser);
+                                            if (lookup.status == LookupStatus.QUERY_ERROR) {
+                                                XposedBridge.log(TAG + " blocked whole-user "
+                                                        + "resetAllModes because hidden-package "
+                                                        + "lookup failed for " + hiddenPackage
+                                                        + " (requestedUser=" + userId
+                                                        + ", resolvedUser=" + targetUser + ")");
+                                                param.setResult(null);
+                                                return;
+                                            }
+                                            if (lookup.status == LookupStatus.FOUND) {
+                                                XposedBridge.log(TAG + " blocked whole-user "
+                                                        + "resetAllModes (requestedUser=" + userId
+                                                        + ", resolvedUser=" + targetUser
+                                                        + ") because hidden package "
+                                                        + hiddenPackage + " is installed");
+                                                param.setResult(null);
+                                                return;
+                                            }
                                         }
                                     }
                                 }
@@ -1680,6 +1684,71 @@ public class HiderModule implements IXposedHookLoadPackage {
                     "installation error: " + t.getClass().getSimpleName());
             XposedBridge.log(TAG + " failed to hook AppOpsService: " + t);
         }
+    }
+
+    /**
+     * Converts AppOps reset selectors into concrete Android user IDs.
+     * USER_CURRENT (-2) resolves to the foreground user; USER_ALL (-1)
+     * enumerates all existing users. Unknown or failed resolution is blocked.
+     */
+    private static int[] resolveAppOpsResetUserIds(int requestedUserId) throws Exception {
+        final int USER_ALL = -1;
+        final int USER_CURRENT = -2;
+
+        if (requestedUserId >= 0) return new int[] {requestedUserId};
+
+        if (requestedUserId == USER_CURRENT) {
+            Class<?> activityManager = Class.forName("android.app.ActivityManager");
+            Object service = XposedHelpers.callStaticMethod(activityManager, "getService");
+            if (service == null) {
+                throw new IllegalStateException("ActivityManager service unavailable");
+            }
+            Object currentUser = XposedHelpers.callMethod(service, "getCurrentUser");
+            if (currentUser == null) {
+                throw new IllegalStateException("current user lookup returned null");
+            }
+            int currentUserId = XposedHelpers.getIntField(currentUser, "id");
+            if (currentUserId < 0) {
+                throw new IllegalStateException("invalid current user id=" + currentUserId);
+            }
+            return new int[] {currentUserId};
+        }
+
+        if (requestedUserId == USER_ALL) {
+            Context context = getSystemContext();
+            if (context == null) {
+                throw new IllegalStateException("system Context unavailable for USER_ALL");
+            }
+            Object userManager = context.getSystemService("user");
+            if (userManager == null) {
+                throw new IllegalStateException("UserManager unavailable for USER_ALL");
+            }
+            Object result = XposedHelpers.callMethod(userManager, "getUsers");
+            if (!(result instanceof List) || ((List<?>) result).isEmpty()) {
+                throw new IllegalStateException("UserManager.getUsers returned no usable users");
+            }
+
+            Set<Integer> userIds = new LinkedHashSet<>();
+            for (Object userInfo : (List<?>) result) {
+                if (userInfo == null) {
+                    throw new IllegalStateException("UserManager returned a null user entry");
+                }
+                int id = XposedHelpers.getIntField(userInfo, "id");
+                if (id < 0) {
+                    throw new IllegalStateException("UserManager returned invalid user id=" + id);
+                }
+                userIds.add(id);
+            }
+            if (userIds.isEmpty()) {
+                throw new IllegalStateException("USER_ALL resolved to an empty user set");
+            }
+            int[] resolved = new int[userIds.size()];
+            int index = 0;
+            for (Integer id : userIds) resolved[index++] = id;
+            return resolved;
+        }
+
+        throw new IllegalStateException("unsupported resetAllModes userId=" + requestedUserId);
     }
 
     private static String firstStringArg(Object[] args) {
