@@ -15,7 +15,7 @@ public final class HookStatusStore {
     private static final String PATH = "/data/system/applist-hider/hooks.status";
     private static final Map<String, Entry> entries = new LinkedHashMap<>();
     private static final String[] REQUIRED_GROUPS = {
-        "AppsFilter", "ComputerEngine", "PackageManagerService",
+        "HiddenList", "AppsFilter", "ComputerEngine", "PackageManagerService",
         "ActivityManagerService", "ActivityTaskManagerService", "Uninstall",
         "ClearUserData", "KillExtras", "SharedUidKillProcessFiltering",
         "AppOpsService", "RevokePermission", "EnableSuspendHidden"
