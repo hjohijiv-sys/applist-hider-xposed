@@ -171,6 +171,10 @@ public class HiderModule implements IXposedHookLoadPackage {
                 + (hiddenListLoaded ? "available" : "UNAVAILABLE")
                 + " with " + HiddenListStore.live.size() + " package(s)");
 
+        // A root-created one-shot marker enables an isolated retry self-test.
+        // It runs only after a successful real load and never edits hidden.list.
+        HiddenListStore.runBootRetrySelfTestIfRequested(hiddenListLoaded);
+
         // Hooks are installed unconditionally (even starting from an empty
         // list): they consult the live set on every call, so a package
         // added to hidden.list later is picked up without reinstalling
