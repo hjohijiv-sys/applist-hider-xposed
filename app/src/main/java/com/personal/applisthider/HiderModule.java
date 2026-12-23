@@ -673,6 +673,45 @@ public class HiderModule implements IXposedHookLoadPackage {
         }
     }
 
+    /**
+     * Test-only enforcement target: package B is treated as hidden by
+     * enforcement hooks for shell UID 2000, without adding it to hidden.list.
+     * This lets tests reach the real operation and exercise the hook's normal
+     * block branch instead of relying on PackageManager visibility filtering.
+     */
+    private static boolean isEnforcementHiddenPackage(String packageName, Set<String> hidden) {
+        if (packageName == null) return false;
+        if (hidden.contains(packageName)) return true;
+        return Binder.getCallingUid() == 2000
+                && "com.personal.abuid.b".equals(packageName)
+                && isEnforcementBlockTestEnabled();
+    }
+
+    private static boolean isEnforcementBlockTestEnabled() {
+        try {
+            Class<?> systemProperties = Class.forName("android.os.SystemProperties");
+            Object enabled = XposedHelpers.callStaticMethod(systemProperties, "getBoolean",
+                    "persist.sys.applisthider.test_enforcement_block", false);
+            return Boolean.TRUE.equals(enabled);
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private static HiddenPackageLookup firstEnforcementHiddenPackageForUid(
+            int uid, Set<String> hidden) {
+        PackageNamesLookup result = resolvePackagesForUid(uid);
+        if (result.status == LookupStatus.QUERY_ERROR) {
+            return new HiddenPackageLookup(LookupStatus.QUERY_ERROR, null);
+        }
+        for (String name : result.packageNames) {
+            if (name != null && isEnforcementHiddenPackage(name, hidden)) {
+                return new HiddenPackageLookup(LookupStatus.FOUND, name);
+            }
+        }
+        return new HiddenPackageLookup(LookupStatus.NOT_FOUND, null);
+    }
+
     /** Test-only fault injection for shell calls targeting package B. */
     private static void maybeInjectFailClosedTest(XC_MethodHook.MethodHookParam param) {
         if (Binder.getCallingUid() != 2000 || !isFailClosedTestInjectionEnabled()) return;
@@ -831,7 +870,7 @@ public class HiderModule implements IXposedHookLoadPackage {
                             String packageName = (String) param.args[0];
                             if (packageName == null) return;
                             maybeInjectFailClosedTest(param);
-                            if (!hidden.contains(packageName)) return;
+                            if (!isEnforcementHiddenPackage(packageName)) return;
                             if (Binder.getCallingUid() == 0) return; // root allowed
 
                             XposedBridge.log(TAG + " blocked " + param.method.getName()
@@ -1087,7 +1126,7 @@ public class HiderModule implements IXposedHookLoadPackage {
                         try {
                                                         maybeInjectFailClosedTest(param);
                             String packageName = extractUninstallPackageName(param.args);
-                            if (packageName == null || !hidden.contains(packageName)) return;
+                            if (packageName == null || !isEnforcementHiddenPackage(packageName)) return;
                             if (Binder.getCallingUid() == 0) return; // root allowed
 
                             XposedBridge.log(TAG + " blocked uninstall of " + packageName
@@ -1226,7 +1265,7 @@ public class HiderModule implements IXposedHookLoadPackage {
                     protected void beforeHookedMethod(MethodHookParam param) {
                         try {
                             String packageName = (String) param.args[0];
-                            if (packageName == null || !hidden.contains(packageName)) return;
+                            if (packageName == null || !isEnforcementHiddenPackage(packageName)) return;
                             if (Binder.getCallingUid() == 0) return; // root allowed
 
                             XposedBridge.log(TAG + " blocked clearApplicationUserData of "
@@ -1408,7 +1447,7 @@ public class HiderModule implements IXposedHookLoadPackage {
                             String packageName = (param.args.length > 0
                                     && param.args[0] instanceof String)
                                     ? (String) param.args[0] : null;
-                            if (packageName == null || !hidden.contains(packageName)) return;
+                            if (packageName == null || !isEnforcementHiddenPackage(packageName)) return;
 
                             XposedBridge.log(TAG + " blocked " + name + " of " + packageName
                                     + " from uid=" + Binder.getCallingUid());
@@ -1854,7 +1893,7 @@ public class HiderModule implements IXposedHookLoadPackage {
                                 Integer uid = secondIntArg(param.args);
                                 HiddenPackageLookup lookup = uid == null
                                         ? new HiddenPackageLookup(LookupStatus.QUERY_ERROR, null)
-                                        : firstHiddenPackageForUid(uid, hidden);
+                                        : firstEnforcementHiddenPackageForUid(uid, hidden);
                                 if (lookup.status == LookupStatus.QUERY_ERROR) {
                                     XposedBridge.log(TAG + " blocked setUidMode because package "
                                             + "lookup failed for uid=" + uid);
@@ -1905,7 +1944,7 @@ public class HiderModule implements IXposedHookLoadPackage {
                                 }
                                 return;
                             }
-                            if (!hidden.contains(packageName)) return;
+                            if (!isEnforcementHiddenPackage(packageName)) return;
 
                             XposedBridge.log(TAG + " blocked " + name + " on " + packageName
                                     + " from uid=" + Binder.getCallingUid());
@@ -2103,7 +2142,7 @@ public class HiderModule implements IXposedHookLoadPackage {
                             if (packageName == null) return;
                             if (Binder.getCallingUid() == 0) return; // root allowed
 
-                            boolean protectsHiddenPackage = hidden.contains(packageName);
+                            boolean protectsHiddenPackage = isEnforcementHiddenPackage(packageName);
                             Integer userId = lastIntArg(param.args);
                             boolean lookupFailed = false;
                             if (!protectsHiddenPackage) {
@@ -2214,7 +2253,7 @@ public class HiderModule implements IXposedHookLoadPackage {
                                 List<String> hiddenPackages = new ArrayList<>();
                                 List<String> visiblePackages = new ArrayList<>();
                                 for (String pkg : packages) {
-                                    if (pkg != null && hidden.contains(pkg)) {
+                                    if (pkg != null && isEnforcementHiddenPackage(pkg)) {
                                         hiddenPackages.add(pkg);
                                     } else {
                                         visiblePackages.add(pkg);
@@ -2245,13 +2284,13 @@ public class HiderModule implements IXposedHookLoadPackage {
                                 for (Object arg : param.args) {
                                     if (arg instanceof ComponentName) {
                                         String pkg = ((ComponentName) arg).getPackageName();
-                                        if (pkg != null && hidden.contains(pkg)) hit = pkg;
+                                        if (pkg != null && isEnforcementHiddenPackage(pkg)) hit = pkg;
                                         break;
                                     }
                                 }
                             } else {
                                 String packageName = firstStringArg(param.args);
-                                if (packageName != null && hidden.contains(packageName)) {
+                                if (packageName != null && isEnforcementHiddenPackage(packageName)) {
                                     hit = packageName;
                                 }
                             }
