@@ -162,10 +162,14 @@ public class HiderModule implements IXposedHookLoadPackage {
         // and for HiddenListWatcher to watch without a manual mkdir/touch.
         HiddenListStore.ensureFileExists("system_server");
 
-        HiddenListStore.reload("system_server");
+        // Initialize the current-boot report before recording the list load:
+        // HiddenList is a required protection group and must not be overwritten
+        // by beginBoot() after a successful read.
         HookStatusStore.beginBoot();
-        XposedBridge.log(TAG + " loaded; " + HiddenListStore.live.size()
-                + " package(s) in hidden list");
+        boolean hiddenListLoaded = HiddenListStore.reload("system_server");
+        XposedBridge.log(TAG + " loaded; hidden list "
+                + (hiddenListLoaded ? "available" : "UNAVAILABLE")
+                + " with " + HiddenListStore.live.size() + " package(s)");
 
         // Hooks are installed unconditionally (even starting from an empty
         // list): they consult the live set on every call, so a package
