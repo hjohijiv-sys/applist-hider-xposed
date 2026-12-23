@@ -96,6 +96,9 @@ public class HiderModule implements IXposedHookLoadPackage {
     /** Cached local PackageManagerService Binder, used for its isolated-owner map. */
     private static volatile Object packageManagerService;
 
+    /** Cached local ActivityManagerService, used for shared-UID process validation. */
+    private static volatile Object activityManagerService;
+
     /** Cached system_server Context, used to send the uninstall-failure IntentSender. */
     private static volatile Context systemContext;
 
@@ -1751,23 +1754,128 @@ public class HiderModule implements IXposedHookLoadPackage {
     }
 
     /**
-     * Allows a hidden package to manage only itself for the exact Android user
-     * targeted by the operation. The full per-user UID is resolved from the
-     * installed ApplicationInfo and compared with Binder's full calling UID.
-     * A missing/ambiguous user or failed lookup never grants the exemption.
+     * Allows a hidden package to manage itself. Exclusive UIDs retain the
+     * original UID-based behavior. Shared UIDs require the calling process
+     * itself to be attributable only to the target package.
+     *
+     * Capture Binder identity before any helper clears it. Every ambiguous or
+     * unavailable piece of process metadata fails closed.
      */
     private static boolean isSelfCallerForPackage(String packageName, int userId) {
-        if (packageName == null || userId < 0) return false;
+        final int callingUid = Binder.getCallingUid();
+        final int callingPid = Binder.getCallingPid();
+        if (packageName == null || userId < 0 || callingPid <= 0) return false;
 
-        int callingUid = Binder.getCallingUid();
-        PackageUidLookup lookup = resolvePackageUid(packageName, userId);
-        if (lookup.status != LookupStatus.FOUND || lookup.uid == null) {
-            XposedBridge.log(TAG + " self-management exemption unavailable for "
-                    + packageName + " (user=" + userId + ", lookup=" + lookup.status + ")");
+        PackageUidLookup targetLookup = resolvePackageUid(packageName, userId);
+        if (targetLookup.status != LookupStatus.FOUND || targetLookup.uid == null
+                || targetLookup.uid != callingUid) {
+            XposedBridge.log(TAG + " self-management denied for " + packageName
+                    + ": target UID mismatch/unavailable (callerUid=" + callingUid
+                    + ", user=" + userId + ", lookup=" + targetLookup.status + ")");
             return false;
         }
 
-        return lookup.uid == callingUid;
+        PackageNamesLookup packagesLookup = resolvePackagesForUid(callingUid);
+        if (packagesLookup.status != LookupStatus.FOUND
+                || packagesLookup.packageNames == null) {
+            XposedBridge.log(TAG + " self-management denied for " + packageName
+                    + ": shared-UID package lookup failed (uid=" + callingUid
+                    + ", status=" + packagesLookup.status + ")");
+            return false;
+        }
+
+        boolean targetPresent = false;
+        for (String name : packagesLookup.packageNames) {
+            if (packageName.equals(name)) targetPresent = true;
+        }
+        if (!targetPresent) {
+            XposedBridge.log(TAG + " self-management denied for " + packageName
+                    + ": target absent from UID package list (uid=" + callingUid + ")");
+            return false;
+        }
+
+        if (packagesLookup.packageNames.length == 1) {
+            return true;
+        }
+
+        return isExclusiveSharedUidProcess(packageName, callingUid, callingPid,
+                packagesLookup.packageNames);
+    }
+
+    /**
+     * Android 12 AMS validation for a caller whose UID belongs to multiple
+     * packages. mPidsSelfLocked maps the captured Binder PID to ProcessRecord;
+     * mProcLock protects process metadata including instrumentation/deps.
+     */
+    private static boolean isExclusiveSharedUidProcess(
+            String targetPackage, int callingUid, int callingPid, String[] sharedPackages) {
+        try {
+            Object ams = getActivityManagerService();
+            if (ams == null) return false;
+
+            Object pidMap = XposedHelpers.getObjectField(ams, "mPidsSelfLocked");
+            Object processRecord;
+            synchronized (pidMap) {
+                processRecord = XposedHelpers.callMethod(pidMap, "get", callingPid);
+            }
+            if (processRecord == null) return false;
+
+            int processUid = XposedHelpers.getIntField(processRecord, "uid");
+            boolean isolated = XposedHelpers.getBooleanField(processRecord, "isolated");
+            Object info = XposedHelpers.getObjectField(processRecord, "info");
+            String primaryPackage = (String) XposedHelpers.getObjectField(info, "packageName");
+            if (processUid != callingUid || isolated
+                    || !targetPackage.equals(primaryPackage)) {
+                return false;
+            }
+
+            Object procLock = XposedHelpers.getObjectField(ams, "mProcLock");
+            synchronized (procLock) {
+                if (XposedHelpers.callMethod(
+                        processRecord, "getActiveInstrumentation") != null) {
+                    return false;
+                }
+
+                Object packageList = XposedHelpers.callMethod(processRecord, "getPkgList");
+                Object packageNames = XposedHelpers.callMethod(packageList, "getPackageList");
+                if (!(packageNames instanceof String[])) return false;
+                String[] processPackages = (String[]) packageNames;
+                if (processPackages.length != 1
+                        || !targetPackage.equals(processPackages[0])) {
+                    return false;
+                }
+
+                Object dependencies = XposedHelpers.callMethod(processRecord, "getPkgDeps");
+                if (dependencies != null) {
+                    for (String sharedPackage : sharedPackages) {
+                        if (sharedPackage == null || targetPackage.equals(sharedPackage)) continue;
+                        Object contains = XposedHelpers.callMethod(
+                                dependencies, "contains", sharedPackage);
+                        if (Boolean.TRUE.equals(contains)) return false;
+                    }
+                }
+            }
+            return true;
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + " shared-UID process validation failed closed for "
+                    + targetPackage + " (uid=" + callingUid + ", pid=" + callingPid + "): " + t);
+            return false;
+        }
+    }
+
+    /** ActivityManager.getService() resolves to the local AMS Binder in system_server. */
+    private static Object getActivityManagerService() {
+        if (activityManagerService != null) return activityManagerService;
+        try {
+            Class<?> activityManagerClass = Class.forName("android.app.ActivityManager");
+            Object service = XposedHelpers.callStaticMethod(activityManagerClass, "getService");
+            if (service == null) return null;
+            activityManagerService = service;
+            return service;
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + " unable to resolve local ActivityManagerService: " + t);
+            return null;
+        }
     }
 
     private static boolean isPackageNotFoundException(Throwable error) {
