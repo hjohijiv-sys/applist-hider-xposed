@@ -1434,7 +1434,8 @@ public class HiderModule implements IXposedHookLoadPackage {
                                         firstHiddenPackageForKillUid(appId, userId, hidden);
                                 if (lookup.status == LookupStatus.QUERY_ERROR) {
                                     XposedBridge.log(TAG + " blocked killUid because package "
-                                            + "lookup failed for uid=" + uid);
+                                            + "lookup failed for appId=" + appId
+                                            + ", userId=" + userId);
                                     param.setResult(null);
                                     return;
                                 }
