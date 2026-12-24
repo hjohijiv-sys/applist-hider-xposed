@@ -413,6 +413,16 @@ public class HiderModule implements IXposedHookLoadPackage {
         if (callingUid == 2000 && isVisibilityDiagnosticBypassEnabled()) return true;
 
         int callingAppId = callingUid % PER_USER_RANGE;
+
+        // AppsFilter's explicit caller UID is also used for internal
+        // system_server package enumeration (notably LauncherAppsService).
+        // Keep the SYSTEM_UID exemption here: denying a hidden package to
+        // this framework path can leave PackageSetting metadata incomplete
+        // and crash system_server during boot. UID alone cannot distinguish
+        // Settings (which shares SYSTEM_UID), so this exemption also applies
+        // to Settings in the AppsFilter path only.
+        if (callingAppId == SYSTEM_APP_ID) return true;
+
         if (callingAppId >= ISOLATED_APP_ID_MIN
                 && callingAppId <= ISOLATED_APP_ID_MAX) {
             Integer ownerUid = resolveIsolatedOwnerUid(callingUid);
