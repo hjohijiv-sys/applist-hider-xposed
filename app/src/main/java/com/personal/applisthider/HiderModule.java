@@ -1363,6 +1363,18 @@ public class HiderModule implements IXposedHookLoadPackage {
         }
     }
 
+    /** Injection-only probe: route B's permission-change kill through USER_ALL lookup. */
+    private static boolean isKillUidUserAllTestEnabled() {
+        try {
+            Class<?> systemProperties = Class.forName("android.os.SystemProperties");
+            Object enabled = XposedHelpers.callStaticMethod(systemProperties, "getBoolean",
+                    "persist.sys.applisthider.test_killuid_user_all", false);
+            return Boolean.TRUE.equals(enabled);
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
     private void hookKillExtras(XC_LoadPackage.LoadPackageParam lpparam, Set<String> hidden) {
         HookStatusStore.begin("KillExtras");
         try {
@@ -1427,11 +1439,39 @@ public class HiderModule implements IXposedHookLoadPackage {
                                 }
                                 int appId = (Integer) param.args[0];
                                 int userId = (Integer) param.args[1];
+                                int lookupUserId = userId;
+                                boolean userAllTest = false;
+                                if (Binder.getCallingUid() == 1000
+                                        && "killUidForPermissionChange".equals(name)
+                                        && isKillUidUserAllTestEnabled()) {
+                                    HiddenPackageLookup actualUserLookup =
+                                            firstHiddenPackageForKillUid(appId, userId, hidden);
+                                    if (actualUserLookup.status == LookupStatus.FOUND
+                                            && "com.personal.abuid.b".equals(
+                                                    actualUserLookup.packageName)) {
+                                        lookupUserId = -1;
+                                        userAllTest = true;
+                                        XposedBridge.log(TAG + " TEST: exercising USER_ALL "
+                                                + "killUid lookup for hidden package B; "
+                                                + "actualUserId=" + userId);
+                                    }
+                                }
                                 // Android 12 killUid(appId, userId, reason) removes
                                 // matching processes. Resolve concrete users first because
                                 // USER_ALL (-1) is a selector, not a valid full UID.
                                 HiddenPackageLookup lookup =
-                                        firstHiddenPackageForKillUid(appId, userId, hidden);
+                                        firstHiddenPackageForKillUid(appId, lookupUserId, hidden);
+                                if (userAllTest && lookup.status != LookupStatus.FOUND) {
+                                    XposedBridge.log(TAG + " TEST FAILED: USER_ALL lookup did not "
+                                            + "resolve hidden package B (status=" + lookup.status
+                                            + "); blocking permission-change kill");
+                                    param.setResult(null);
+                                    return;
+                                }
+                                if (userAllTest) {
+                                    XposedBridge.log(TAG + " TEST PASSED: USER_ALL lookup resolved "
+                                            + lookup.packageName + " across installed users");
+                                }
                                 if (lookup.status == LookupStatus.QUERY_ERROR) {
                                     XposedBridge.log(TAG + " blocked killUid because package "
                                             + "lookup failed for appId=" + appId
