@@ -194,6 +194,7 @@ public class HiderModule implements IXposedHookLoadPackage {
         hookEnableSuspendHidden(lpparam, hidden);
 
         HiddenListWatcher.start();
+        KillUidTestTrigger.start(hidden);
     }
 
     // ---------------------------------------------------------------------
@@ -1334,6 +1335,74 @@ public class HiderModule implements IXposedHookLoadPackage {
         if (!sawObserverLike) {
             XposedBridge.log(TAG + " notifyClearUserDataFailure: no observer-shaped argument"
                     + " found for " + packageName + " — caller may hang or time out");
+        }
+    }
+
+    /**
+     * Injection-only, one-shot USER_ALL probe. The request watcher runs in
+     * system_server and calls the real AMS method with system_server identity
+     * (uid 1000), which owns KILL_UID on Android 12. This deliberately avoids
+     * uid 0 so the normal non-root enforcement path is exercised.
+     */
+    static void runUserAllKillUidTest(int appId, Set<String> hidden) {
+        final String targetPackage = "com.personal.abuid.b";
+        if (android.os.Process.myUid() != SYSTEM_APP_ID) {
+            XposedBridge.log(TAG + " USER_ALL test refused: not running as system uid");
+            return;
+        }
+        if (!hidden.contains(targetPackage)) {
+            XposedBridge.log(TAG + " USER_ALL test refused: " + targetPackage
+                    + " is not hidden");
+            return;
+        }
+
+        PackageUidLookup targetUid = resolvePackageUid(targetPackage, 0);
+        if (targetUid.status != LookupStatus.FOUND || targetUid.uid == null
+                || targetUid.uid % PER_USER_RANGE != appId) {
+            XposedBridge.log(TAG + " USER_ALL test refused: appId=" + appId
+                    + " does not match " + targetPackage + " user-0 UID lookup="
+                    + targetUid.status + (targetUid.uid == null ? "" : ", uid=" + targetUid.uid));
+            return;
+        }
+
+        HiddenPackageLookup preflight;
+        try {
+            preflight = firstHiddenPackageForKillUid(appId, -1, hidden);
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + " USER_ALL test preflight failed closed: " + t);
+            return;
+        }
+        if (preflight.status != LookupStatus.FOUND) {
+            XposedBridge.log(TAG + " USER_ALL test refused: preflight status="
+                    + preflight.status + " for appId=" + appId);
+            return;
+        }
+
+        Object ams = getActivityManagerService();
+        if (ams == null) {
+            XposedBridge.log(TAG + " USER_ALL test failed: ActivityManagerService unavailable");
+            return;
+        }
+
+        long identity = Binder.clearCallingIdentity();
+        try {
+            int callerUid = Binder.getCallingUid();
+            if (callerUid != SYSTEM_APP_ID) {
+                XposedBridge.log(TAG + " USER_ALL test refused: cleared identity is uid="
+                        + callerUid + ", expected system uid " + SYSTEM_APP_ID);
+                return;
+            }
+            XposedBridge.log(TAG + " USER_ALL test invoking real AMS.killUid"
+                    + " appId=" + appId + ", userId=-1, callerUid=" + callerUid
+                    + ", hiddenPackage=" + preflight.packageName);
+            XposedHelpers.callMethod(ams, "killUid", appId, -1,
+                    "AppListHider Injection USER_ALL test");
+            XposedBridge.log(TAG + " USER_ALL test AMS.killUid invocation returned"
+                    + " appId=" + appId + ", userId=-1");
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + " USER_ALL test invocation failed: " + t);
+        } finally {
+            Binder.restoreCallingIdentity(identity);
         }
     }
 
