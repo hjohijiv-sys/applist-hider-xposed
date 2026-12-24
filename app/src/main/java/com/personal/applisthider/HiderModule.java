@@ -395,51 +395,6 @@ public class HiderModule implements IXposedHookLoadPackage {
         return targetUid != null && targetUid == callingUid;
     }
 
-    /**
-     * AppsFilter supplies its caller UID explicitly. Do not combine that UID
-     * with Binder.getCallingPid(): the Binder identity may belong to a
-     * different context when this framework method is invoked internally.
-     *
-     * UID-only policy: root and the explicit diagnostic bypass remain allowed;
-     * isolated callers are checked against their mapped owner UID; SystemUI
-     * is checked against its package UID; ordinary self-lookups require an
-     * exact full-UID match. The shared system UID is deliberately not exempt
-     * here because UID alone cannot distinguish Settings from other system
-     * processes.
-     */
-    private static boolean isAppsFilterCallerExemptByUid(
-            Integer targetUid, int callingUid) {
-        if (callingUid == 0) return true;
-        if (callingUid == 2000 && isVisibilityDiagnosticBypassEnabled()) return true;
-
-        int callingAppId = callingUid % PER_USER_RANGE;
-
-        // AppsFilter's explicit caller UID is also used for internal
-        // system_server package enumeration (notably LauncherAppsService).
-        // Keep the SYSTEM_UID exemption here: denying a hidden package to
-        // this framework path can leave PackageSetting metadata incomplete
-        // and crash system_server during boot. UID alone cannot distinguish
-        // Settings (which shares SYSTEM_UID), so this exemption also applies
-        // to Settings in the AppsFilter path only.
-        if (callingAppId == SYSTEM_APP_ID) return true;
-
-        if (callingAppId >= ISOLATED_APP_ID_MIN
-                && callingAppId <= ISOLATED_APP_ID_MAX) {
-            Integer ownerUid = resolveIsolatedOwnerUid(callingUid);
-            return ownerUid != null && targetUid != null && ownerUid.equals(targetUid);
-        }
-
-        int userId = callingUid / PER_USER_RANGE;
-        PackageUidLookup systemUiLookup = resolvePackageUid(SYSTEMUI_PACKAGE, userId);
-        if (systemUiLookup.status == LookupStatus.FOUND
-                && systemUiLookup.uid != null
-                && systemUiLookup.uid == callingUid) {
-            return true;
-        }
-
-        return targetUid != null && targetUid == callingUid;
-    }
-
     /** Temporary test-only property gate; defaults to disabled. */
     private static boolean isVisibilityDiagnosticBypassEnabled() {
         try {
@@ -583,7 +538,7 @@ public class HiderModule implements IXposedHookLoadPackage {
                                         + name + " (PackageSetting class="
                                         + param.args[2].getClass().getName() + ")");
                             }
-                            if (isAppsFilterCallerExemptByUid(targetUid, callingUid)) return;
+                            if (isCallerExemptByUid(targetUid, callingUid)) return;
 
                             param.setResult(true);
                         } catch (Throwable t) {
