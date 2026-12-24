@@ -1191,16 +1191,19 @@ public class HiderModule implements IXposedHookLoadPackage {
                                 }
                                 int appId = (Integer) param.args[0];
                                 int userId = (Integer) param.args[1];
-                                // Android 12 killUid(appId, userId, reason) removes every
-                                // process under the UID. If that UID contains a hidden
-                                // package, let ProcessList decide process-by-process:
-                                // hidden-only processes may die; visible-only and mixed
-                                // processes must survive.
-                                int uid = userId * PER_USER_RANGE + appId;
-                                HiddenPackageLookup lookup = firstHiddenPackageForUid(uid, hidden);
+                                // killUid receives an appId plus a user selector, not a
+                                // full UID. Expand USER_ALL before constructing per-user UIDs.
+                                HiddenPackageLookup lookup =
+                                        firstHiddenPackageForKillUid(appId, userId, hidden);
+                                XposedBridge.log(TAG + " killUid lookup result method=" + name
+                                        + ", appId=" + appId + ", userId=" + userId
+                                        + ", status=" + lookup.status
+                                        + (lookup.packageName == null ? ""
+                                        : ", hiddenPackage=" + lookup.packageName));
                                 if (lookup.status == LookupStatus.QUERY_ERROR) {
                                     XposedBridge.log(TAG + " blocked killUid because package "
-                                            + "lookup failed for uid=" + uid);
+                                            + "lookup failed for appId=" + appId
+                                            + ", userId=" + userId);
                                     param.setResult(null);
                                     return;
                                 }
@@ -1212,8 +1215,8 @@ public class HiderModule implements IXposedHookLoadPackage {
                                 param.setObjectExtra(SHARED_UID_KILL_EXTRA, Boolean.TRUE);
                                 inSharedUidKill.set(previousDepth == null ? 1 : previousDepth + 1);
                                 XposedBridge.log(TAG + " applying per-process killUid protection"
-                                        + " for uid=" + uid + " from caller="
-                                        + Binder.getCallingUid());
+                                        + " for appId=" + appId + ", userId=" + userId
+                                        + " from caller=" + Binder.getCallingUid());
                                 return;
                             }
 
@@ -1310,9 +1313,9 @@ public class HiderModule implements IXposedHookLoadPackage {
                         if (inSharedUidKill.get() == null) return;
                         try {
                             Object processRecord = param.args[0];
-                            if (!processContainsOnlyHiddenPackages(processRecord, hidden)) {
-                                XposedBridge.log(TAG + " preserved non-hidden process during"
-                                        + " shared-UID kill: " + processRecord);
+                            if (processContainsHiddenPackage(processRecord, hidden)) {
+                                XposedBridge.log(TAG + " preserved hidden-package process during"
+                                        + " killUid: " + processRecord);
                                 param.setResult(false);
                             }
                         } catch (Throwable t) {
@@ -1341,9 +1344,9 @@ public class HiderModule implements IXposedHookLoadPackage {
                             Object appInfo = XposedHelpers.callMethod(appZygote, "getAppInfo");
                             Object value = XposedHelpers.getObjectField(appInfo, "packageName");
                             String packageName = value instanceof String ? (String) value : null;
-                            if (packageName == null || !hidden.contains(packageName)) {
-                                XposedBridge.log(TAG + " preserved visible app zygote during"
-                                        + " shared-UID kill: " + packageName);
+                            if (packageName == null || hidden.contains(packageName)) {
+                                XposedBridge.log(TAG + " preserved hidden app zygote during"
+                                        + " killUid: " + packageName);
                                 param.setResult(null);
                             }
                         } catch (Throwable t) {
@@ -1368,18 +1371,22 @@ public class HiderModule implements IXposedHookLoadPackage {
         }
     }
 
-    private static boolean processContainsOnlyHiddenPackages(Object processRecord, Set<String> hidden) {
-        if (processRecord == null) return false;
+    /**
+     * True when a process hosts at least one hidden package. Such a process
+     * must survive non-root UID-wide kills, even when it also hosts visible
+     * packages (Android cannot remove only one package from a shared process).
+     * Unknown ownership is preserved because this runs before irreversible removal.
+     */
+    private static boolean processContainsHiddenPackage(
+            Object processRecord, Set<String> hidden) {
+        if (processRecord == null) return true;
         try {
             Object pkgList = XposedHelpers.callMethod(processRecord, "getPkgList");
             if (pkgList instanceof Map) {
-                boolean sawPackage = false;
                 for (Object name : ((Map<?, ?>) pkgList).keySet()) {
-                    if (!(name instanceof String)) continue;
-                    sawPackage = true;
-                    if (!hidden.contains(name)) return false;
+                    if (name instanceof String && hidden.contains(name)) return true;
                 }
-                return sawPackage;
+                if (!((Map<?, ?>) pkgList).isEmpty()) return false;
             }
         } catch (Throwable ignored) { }
 
@@ -1387,14 +1394,60 @@ public class HiderModule implements IXposedHookLoadPackage {
             Object packages = XposedHelpers.callMethod(processRecord, "getPackageList");
             if (packages instanceof String[]) {
                 String[] names = (String[]) packages;
-                if (names.length == 0) return false;
                 for (String name : names) {
-                    if (name == null || !hidden.contains(name)) return false;
+                    if (name != null && hidden.contains(name)) return true;
                 }
-                return true;
+                if (names.length > 0) return false;
             }
         } catch (Throwable ignored) { }
-        return false;
+        return true;
+    }
+
+    /**
+     * Resolves hidden-package membership for killUid's appId/user selector.
+     * USER_ALL is expanded into concrete users before constructing full UIDs.
+     * Any unresolved user or UID lookup fails closed.
+     */
+    private static HiddenPackageLookup firstHiddenPackageForKillUid(
+            int appId, int requestedUserId, Set<String> hidden) throws Exception {
+        if (appId < 0 || appId >= PER_USER_RANGE) {
+            return new HiddenPackageLookup(LookupStatus.QUERY_ERROR, null);
+        }
+
+        final int[] userIds;
+        if (requestedUserId == -1) {
+            userIds = resolveAppOpsResetUserIds(requestedUserId);
+        } else if (requestedUserId >= 0) {
+            userIds = new int[] {requestedUserId};
+        } else {
+            return new HiddenPackageLookup(LookupStatus.QUERY_ERROR, null);
+        }
+
+        if (requestedUserId == -1) {
+            XposedBridge.log(TAG + " killUid USER_ALL expanded users="
+                    + java.util.Arrays.toString(userIds) + ", appId=" + appId);
+        }
+        for (int userId : userIds) {
+            long uidLong = (long) userId * PER_USER_RANGE + appId;
+            if (uidLong < 0 || uidLong > Integer.MAX_VALUE) {
+                if (requestedUserId == -1) {
+                    XposedBridge.log(TAG + " killUid USER_ALL invalid full UID"
+                            + " for userId=" + userId + ", appId=" + appId);
+                }
+                return new HiddenPackageLookup(LookupStatus.QUERY_ERROR, null);
+            }
+            HiddenPackageLookup lookup =
+                    firstHiddenPackageForUid((int) uidLong, hidden);
+            if (requestedUserId == -1) {
+                XposedBridge.log(TAG + " killUid USER_ALL checked userId=" + userId
+                        + ", uid=" + uidLong + ", status=" + lookup.status
+                        + (lookup.packageName == null ? ""
+                        : ", hiddenPackage=" + lookup.packageName));
+            }
+            if (lookup.status == LookupStatus.QUERY_ERROR) return lookup;
+            if (lookup.status == LookupStatus.FOUND) return lookup;
+        }
+        return new HiddenPackageLookup(LookupStatus.NOT_FOUND, null);
     }
 
     /**
