@@ -1630,7 +1630,7 @@ public class HiderModule implements IXposedHookLoadPackage {
                             Object appInfo = XposedHelpers.callMethod(appZygote, "getAppInfo");
                             Object value = XposedHelpers.getObjectField(appInfo, "packageName");
                             String packageName = value instanceof String ? (String) value : null;
-                            if (packageName != null && hidden.contains(packageName)) {
+                            if (packageName == null || hidden.contains(packageName)) {
                                 XposedBridge.log(TAG + " preserved hidden app zygote during"
                                         + " killUid: " + packageName);
                                 param.setResult(null);
@@ -1670,7 +1670,9 @@ public class HiderModule implements IXposedHookLoadPackage {
      */
     private static boolean processContainsHiddenPackage(
             Object processRecord, Set<String> hidden) {
-        if (processRecord == null) return false;
+        // Unknown ownership must be preserved: this hook runs immediately
+        // before an irreversible process removal.
+        if (processRecord == null) return true;
         try {
             Object pkgList = XposedHelpers.callMethod(processRecord, "getPkgList");
             if (pkgList instanceof Map) {
@@ -1684,12 +1686,14 @@ public class HiderModule implements IXposedHookLoadPackage {
         try {
             Object packages = XposedHelpers.callMethod(processRecord, "getPackageList");
             if (packages instanceof String[]) {
-                for (String name : (String[]) packages) {
+                String[] names = (String[]) packages;
+                for (String name : names) {
                     if (name != null && hidden.contains(name)) return true;
                 }
+                if (names.length > 0) return false;
             }
         } catch (Throwable ignored) { }
-        return false;
+        return true;
     }
 
     /**
