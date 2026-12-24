@@ -21,7 +21,7 @@ import de.robv.android.xposed.XposedBridge;
  */
 final class KillUidTestTrigger {
     private static final String TAG = "[AppListHider]";
-    private static final String DIRECTORY = "/data/system/applist-hider";
+    private static final String DIRECTORY = "/data/system/applist-hider/test";
     private static final String REQUEST_NAME = "killuid-user-all.request";
     private static final int WATCH_MASK = FileObserver.CLOSE_WRITE | FileObserver.MOVED_TO;
 
@@ -34,8 +34,8 @@ final class KillUidTestTrigger {
     static void start(Set<String> hidden) {
         try {
             File directory = new File(DIRECTORY);
-            if (!directory.isDirectory()) {
-                XposedBridge.log(TAG + " USER_ALL test watcher not started: directory unavailable");
+            if (!directory.isDirectory() && !directory.mkdir()) {
+                XposedBridge.log(TAG + " USER_ALL test watcher not started: test directory unavailable");
                 return;
             }
 
