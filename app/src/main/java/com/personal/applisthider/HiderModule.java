@@ -1415,7 +1415,15 @@ public class HiderModule implements IXposedHookLoadPackage {
                     @Override
                     protected void beforeHookedMethod(MethodHookParam param) {
                         try {
-                            if (Binder.getCallingUid() == 0) return; // root allowed
+                            int entryCallerUid = Binder.getCallingUid();
+                            if (isKillUid && isKillUidUserAllTestEnabled()) {
+                                XposedBridge.log(TAG + " TEST: killUid entry method=" + name
+                                        + ", callerUid=" + entryCallerUid
+                                        + ", callerPid=" + Binder.getCallingPid()
+                                        + ", appId=" + (param.args.length > 0 ? param.args[0] : "?")
+                                        + ", userId=" + (param.args.length > 1 ? param.args[1] : "?"));
+                            }
+                            if (entryCallerUid == 0) return; // root allowed
 
                             if (isKillUid) {
                                 if (!supportedKillUidSignature) {
