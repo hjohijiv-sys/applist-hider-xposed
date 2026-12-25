@@ -2646,6 +2646,13 @@ public class HiderModule implements IXposedHookLoadPackage {
         }
     }
 
+    private static Integer firstIntArg(Object[] args) {
+        for (Object arg : args) {
+            if (arg instanceof Integer) return (Integer) arg;
+        }
+        return null;
+    }
+
     private static Integer lastIntArg(Object[] args) {
         Integer result = null;
         for (Object arg : args) if (arg instanceof Integer) result = (Integer) arg;
