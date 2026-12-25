@@ -109,6 +109,7 @@ final class HiddenListWatcher {
                 return;
             }
             Set<String> after = HiddenListStore.live;
+            HiderModule.refreshHiddenAppOpsUidSnapshot("HiddenListWatcher");
 
             Set<String> newlyHidden = new HashSet<>(after);
             newlyHidden.removeAll(before);
