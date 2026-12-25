@@ -2616,6 +2616,7 @@ public class HiderModule implements IXposedHookLoadPackage {
 
     private static void logAppOpsReadTrace(
             String source, String method, int op, int uid, String pkg, Object result) {
+        if (!appOpsReadProbeRunning.get()) return;
         int count = appOpsReadTraceCount.incrementAndGet();
         if (count > 240) {
             if (count == 241) XposedBridge.log(TAG
@@ -2672,6 +2673,7 @@ public class HiderModule implements IXposedHookLoadPackage {
             }
             // Delete before invoking AppOps so a second write can queue another run.
             request.delete();
+            appOpsReadTraceCount.set(0);
             runAppOpsReadProbe(requested);
         } catch (Throwable t) {
             XposedBridge.log(TAG + " AppOps read-probe request failed: " + t);
@@ -2717,24 +2719,9 @@ public class HiderModule implements IXposedHookLoadPackage {
                 continue;
             }
             int uid = lookup.uid;
-            String suspended = "unknown";
-            try {
-                Context context = getSystemContext();
-                if (context != null) {
-                    Object userHandle = XposedHelpers.callStaticMethod(
-                            android.os.UserHandle.class, "of", userId);
-                    Object userContext = XposedHelpers.callMethod(
-                            context, "createContextAsUser", userHandle, 0);
-                    Object packageManager = XposedHelpers.callMethod(
-                            userContext, "getPackageManager");
-                    suspended = String.valueOf(XposedHelpers.callMethod(
-                            packageManager, "isPackageSuspendedForUser", packageName));
-                }
-            } catch (Throwable t) {
-                suspended = "query-failed:" + t.getClass().getSimpleName();
-            }
             XposedBridge.log(TAG + " [AppOps READ PROBE] TARGET package=" + packageName
-                    + " user=" + userId + " uid=" + uid + " suspended=" + suspended);
+                    + " user=" + userId + " uid=" + uid
+                    + " suspended=not-probed (inspect dumpsys package separately)");
             for (Integer opValue : PROTECTED_APP_OPS) {
                 if (opValue == null) continue;
                 int op = opValue;
@@ -2802,10 +2789,10 @@ public class HiderModule implements IXposedHookLoadPackage {
     private static void runCheckOperationRawProbe(
             Object service, int op, int uid, String packageName) {
         Method raw = findAppOpsMethod(service.getClass(), "checkOperationRaw",
-                int.class, int.class, String.class);
+                int.class, int.class, String.class, String.class);
         if (raw == null) return;
         try {
-            Object result = raw.invoke(service, op, uid, packageName);
+            Object result = raw.invoke(service, op, uid, packageName, null);
             logAppOpsReadTrace("PUBLIC", "checkOperationRaw",
                     op, uid, packageName, result);
         } catch (Throwable t) {
@@ -2820,8 +2807,7 @@ public class HiderModule implements IXposedHookLoadPackage {
                 android.os.IBinder.class, int.class, int.class, String.class, String.class,
                 boolean.class, boolean.class, String.class, boolean.class, int.class, int.class);
         Method finish = findAppOpsMethod(service.getClass(), "finishOperation",
-                android.os.IBinder.class, int.class, int.class, String.class, String.class,
-                int.class, int.class);
+                android.os.IBinder.class, int.class, int.class, String.class, String.class);
         if (start == null || finish == null) {
             XposedBridge.log(TAG + " [AppOps READ PROBE] start/finish signature missing"
                     + " start=" + (start != null) + " finish=" + (finish != null));
@@ -2842,7 +2828,7 @@ public class HiderModule implements IXposedHookLoadPackage {
         } finally {
             if (startedAllowed) {
                 try {
-                    finish.invoke(service, token, op, uid, packageName, null, 0, -1);
+                    finish.invoke(service, token, op, uid, packageName, null);
                     XposedBridge.log(TAG + " [AppOps READ PROBE] finishOperation completed"
                             + " op=" + op + " uid=" + uid + " package=" + packageName);
                 } catch (Throwable t) {
