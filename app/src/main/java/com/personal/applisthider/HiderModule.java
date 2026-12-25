@@ -59,8 +59,8 @@ public class HiderModule implements IXposedHookLoadPackage {
     /** PackageManager.DELETE_FAILED_INTERNAL_ERROR, @hide constant. */
     private static final int DELETE_FAILED_INTERNAL_ERROR = -1;
 
-    // AppOps protection phase 1: observe protected writes without changing legacy behavior.
-    private static final boolean LOG_ONLY = true;
+    // AppOps protection phase 2: enforce protected writes for hidden UIDs.
+    private static final boolean LOG_ONLY = false;
     private static final int MAX_APP_OPS_DIAGNOSTIC_LOGS = 40;
     private static final AtomicInteger appOpsDiagnosticLogCount = new AtomicInteger(0);
     private static final Set<Integer> PROTECTED_APP_OPS = new HashSet<>();
@@ -2259,7 +2259,7 @@ public class HiderModule implements IXposedHookLoadPackage {
         }
         String stack = android.util.Log.getStackTraceString(
                 new Throwable("AppOps protected write attempt"));
-        XposedBridge.log(TAG + " [AppOps LOG_ONLY] BLOCK candidate"
+        XposedBridge.log(TAG + " [AppOps BLOCK]"
                 + " op=" + code + " uid=" + uid + " mode=" + mode
                 + " pid=" + callingPid + " callerUid=" + callingUid
                 + "\n" + stack);
@@ -2338,8 +2338,7 @@ public class HiderModule implements IXposedHookLoadPackage {
                                 return;
                             }
                         } catch (Throwable t) {
-                            // Phase 1 is diagnostic only: a decision failure must preserve
-                            // the exact legacy enforcement path below.
+                            // If the phase-2 decision fails, preserve the legacy enforcement path below.
                             XposedBridge.log(TAG + " AppOps diagnostic decision failed; "
                                     + "continuing legacy logic: " + t);
                         }
@@ -2454,8 +2453,8 @@ public class HiderModule implements IXposedHookLoadPackage {
                 });
             }
 
-            // The snapshot is refreshed once PackageManager is ready. This is
-            // not reconciliation; it only updates the phase-1 diagnostic UID set.
+            // The UID snapshot is refreshed once PackageManager is ready. Full
+            // AppOps reconciliation is deliberately deferred to phase 3.
             systemReadyCount = XposedBridge.hookAllMethods(
                     cls, "systemReady", new XC_MethodHook() {
                         @Override
@@ -2469,13 +2468,13 @@ public class HiderModule implements IXposedHookLoadPackage {
                     && signaturesMatch && setUidModeCount == 2 && setModeCount == 2
                     && resetInstalled && systemReadyCount > 0;
             HookStatusStore.record("AppOpsService", hooksInstalled,
-                    "phase=1-LOG_ONLY, LOG_ONLY=" + LOG_ONLY
+                    "phase=2-ENFORCEMENT, LOG_ONLY=" + LOG_ONLY
                             + ", setUidMode=" + setUidModeCount + "/2"
                             + ", setMode=" + setModeCount + "/2"
                             + ", resetAllModes=" + resetCount
                             + ", systemReady=" + systemReadyCount
                             + ", opsInitialized=" + appOpsProtectionInitialized);
-            XposedBridge.log(TAG + " AppOpsService phase-1 hooks: setUidMode="
+            XposedBridge.log(TAG + " AppOpsService phase-2 hooks: setUidMode="
                     + setUidModeCount + "/2, setMode=" + setModeCount + "/2"
                     + ", resetAllModes=" + resetCount
                     + ", systemReady=" + systemReadyCount
