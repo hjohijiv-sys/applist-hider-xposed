@@ -896,16 +896,22 @@ public class HiderModule implements IXposedHookLoadPackage {
             int count = 0;
             int forceStopCount = 0;
             int killBackgroundCount = 0;
-            String[] names = {"forceStopPackage", "killBackgroundProcesses"};
-
             for (Method method : cls.getDeclaredMethods()) {
-                boolean match = false;
-                for (String name : names) {
-                    if (name.equals(method.getName())) { match = true; break; }
-                }
-                if (!match) continue;
+                String methodName = method.getName();
                 Class<?>[] types = method.getParameterTypes();
-                if (types.length == 0 || types[0] != String.class) continue;
+
+                // Section 9.2: hook only the public Binder-facing API. Do not
+                // intercept forceStopPackageLocked or other internal overloads.
+                boolean isForceStop = "forceStopPackage".equals(methodName)
+                        && java.lang.reflect.Modifier.isPublic(method.getModifiers())
+                        && method.getReturnType() == void.class
+                        && types.length == 2
+                        && types[0] == String.class
+                        && types[1] == int.class;
+                // Preserve the existing killBackgroundProcesses protection.
+                boolean isKillBackground = "killBackgroundProcesses".equals(methodName)
+                        && types.length > 0 && types[0] == String.class;
+                if (!isForceStop && !isKillBackground) continue;
 
                 XposedBridge.hookMethod(method, new XC_MethodHook() {
                     @Override
