@@ -2721,8 +2721,14 @@ public class HiderModule implements IXposedHookLoadPackage {
             try {
                 Context context = getSystemContext();
                 if (context != null) {
-                    suspended = String.valueOf(context.getPackageManager()
-                            .isPackageSuspendedForUser(packageName, userId));
+                    Object userHandle = XposedHelpers.callStaticMethod(
+                            android.os.UserHandle.class, "of", userId);
+                    Object userContext = XposedHelpers.callMethod(
+                            context, "createContextAsUser", userHandle, 0);
+                    Object packageManager = XposedHelpers.callMethod(
+                            userContext, "getPackageManager");
+                    suspended = String.valueOf(XposedHelpers.callMethod(
+                            packageManager, "isPackageSuspendedForUser", packageName));
                 }
             } catch (Throwable t) {
                 suspended = "query-failed:" + t.getClass().getSimpleName();
