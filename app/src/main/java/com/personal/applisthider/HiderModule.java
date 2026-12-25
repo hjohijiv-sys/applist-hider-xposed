@@ -25,6 +25,7 @@ import android.content.pm.PackageInstaller;
 import android.content.pm.PackageManager;
 import android.content.pm.VersionedPackage;
 import android.os.Binder;
+import android.os.FileObserver;
 import android.os.Handler;
 import android.os.HandlerThread;
 
@@ -73,6 +74,13 @@ public class HiderModule implements IXposedHookLoadPackage {
     private static volatile Handler appOpsReconcileHandler;
     private static final Object appOpsReconcileInitLock = new Object();
     private static final AtomicBoolean appOpsBootReconciliationScheduled = new AtomicBoolean(false);
+
+    // Injection-only, manually triggered AppOps read-path diagnostic.
+    private static final String APP_OPS_READ_PROBE_REQUEST =
+            "/data/system/applist-hider/read-probe.request";
+    private static final AtomicBoolean appOpsReadProbeRunning = new AtomicBoolean(false);
+    private static final AtomicInteger appOpsReadTraceCount = new AtomicInteger(0);
+    private static volatile FileObserver appOpsReadProbeObserver;
 
     private enum AppOpsVerdict { BLOCK, PASS, OLD_LOGIC }
 
@@ -2479,6 +2487,7 @@ public class HiderModule implements IXposedHookLoadPackage {
                         }
                     }).size();
 
+            int readProbeHooks = hookAppOpsReadDiagnostics(cls);
             int bootPhaseCount = hookAppOpsBootCompleted(lpparam.classLoader);
             boolean resetInstalled = resetCount > 0;
             boolean hooksInstalled = appOpsProtectionInitialized
@@ -2491,6 +2500,7 @@ public class HiderModule implements IXposedHookLoadPackage {
                             + ", resetAllModes=" + resetCount
                             + ", systemReady=" + systemReadyCount
                             + ", bootCompleted=" + bootPhaseCount
+                            + ", readProbeHooks=" + readProbeHooks
                             + ", opsInitialized=" + appOpsProtectionInitialized);
             XposedBridge.log(TAG + " AppOpsService phase-3 hooks: setUidMode="
                     + setUidModeCount + "/2, setMode=" + setModeCount + "/2"
@@ -2503,6 +2513,325 @@ public class HiderModule implements IXposedHookLoadPackage {
                     "installation error: " + t.getClass().getSimpleName());
             XposedBridge.log(TAG + " failed to hook AppOpsService: " + t);
         }
+    }
+
+
+    /**
+     * Injection-only observation hooks for the private read implementations.
+     * They never alter arguments or results. The request-file runner below
+     * invokes the public AppOpsService entry points and records their results.
+     */
+    private static int hookAppOpsReadDiagnostics(Class<?> cls) {
+        int installed = 0;
+        for (Method method : cls.getDeclaredMethods()) {
+            String name = method.getName();
+            Class<?>[] p = method.getParameterTypes();
+            final int codeIndex;
+            final int uidIndex;
+            final int packageIndex;
+            if ("checkOperationImpl".equals(name)
+                    && p.length == 5 && p[0] == int.class && p[1] == int.class
+                    && p[2] == String.class && p[3] == String.class
+                    && p[4] == boolean.class) {
+                codeIndex = 0; uidIndex = 1; packageIndex = 2;
+            } else if ("noteOperationImpl".equals(name)
+                    && p.length == 7 && p[0] == int.class && p[1] == int.class
+                    && p[2] == String.class && p[3] == String.class
+                    && p[4] == boolean.class && p[5] == String.class
+                    && p[6] == boolean.class) {
+                codeIndex = 0; uidIndex = 1; packageIndex = 2;
+            } else if ("startOperationImpl".equals(name)
+                    && p.length == 11 && android.os.IBinder.class.isAssignableFrom(p[0])
+                    && p[1] == int.class && p[2] == int.class
+                    && p[3] == String.class && p[4] == String.class
+                    && p[5] == boolean.class && p[6] == boolean.class
+                    && p[7] == String.class && p[8] == boolean.class
+                    && p[9] == int.class && p[10] == int.class) {
+                codeIndex = 1; uidIndex = 2; packageIndex = 3;
+            } else {
+                continue;
+            }
+
+            final String methodName = name;
+            final int opIndex = codeIndex;
+            final int targetUidIndex = uidIndex;
+            final int targetPackageIndex = packageIndex;
+            XposedBridge.hookMethod(method, new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) {
+                    try {
+                        int op = (Integer) param.args[opIndex];
+                        if (!isProtectedAppOpCode(op)) return;
+                        int uid = (Integer) param.args[targetUidIndex];
+                        String pkg = (String) param.args[targetPackageIndex];
+                        Object result = param.hasThrowable()
+                                ? "THREW " + param.getThrowable()
+                                : describeAppOpsMode(param.getResult());
+                        logAppOpsReadTrace("IMPL", methodName, op, uid, pkg, result);
+                    } catch (Throwable t) {
+                        XposedBridge.log(TAG + " [AppOps READ TRACE] "
+                                + methodName + " logging failed: " + t);
+                    }
+                }
+            });
+            installed++;
+        }
+        XposedBridge.log(TAG + " AppOps read-path diagnostic hooks installed="
+                + installed + "/3");
+        return installed;
+    }
+
+    private static boolean isProtectedAppOpCode(int code) {
+        try {
+            Object switchOp = XposedHelpers.callStaticMethod(
+                    AppOpsManager.class, "opToSwitch", code);
+            return switchOp instanceof Integer
+                    && PROTECTED_APP_OPS.contains((Integer) switchOp);
+        } catch (Throwable ignored) {
+            return PROTECTED_APP_OPS.contains(code);
+        }
+    }
+
+    private static String describeAppOpsMode(Object result) {
+        if (result == null) return "null";
+        if (result instanceof Integer) return result + "(" + appOpsModeName((Integer) result) + ")";
+        try {
+            Object mode = XposedHelpers.callMethod(result, "getOpMode");
+            if (mode instanceof Integer) {
+                return mode + "(" + appOpsModeName((Integer) mode) + "), result="
+                        + result.getClass().getSimpleName();
+            }
+        } catch (Throwable ignored) { }
+        return result.getClass().getSimpleName() + ":" + String.valueOf(result);
+    }
+
+    private static String appOpsModeName(int mode) {
+        if (mode == AppOpsManager.MODE_ALLOWED) return "ALLOWED";
+        if (mode == AppOpsManager.MODE_IGNORED) return "IGNORED";
+        if (mode == AppOpsManager.MODE_ERRORED) return "ERRORED";
+        if (mode == AppOpsManager.MODE_DEFAULT) return "DEFAULT";
+        return "MODE_" + mode;
+    }
+
+    private static void logAppOpsReadTrace(
+            String source, String method, int op, int uid, String pkg, Object result) {
+        int count = appOpsReadTraceCount.incrementAndGet();
+        if (count > 240) {
+            if (count == 241) XposedBridge.log(TAG
+                    + " [AppOps READ TRACE] log cap reached; further traces suppressed");
+            return;
+        }
+        String opName;
+        try {
+            opName = String.valueOf(XposedHelpers.callStaticMethod(
+                    AppOpsManager.class, "opToName", op));
+        } catch (Throwable ignored) {
+            opName = String.valueOf(op);
+        }
+        XposedBridge.log(TAG + " [AppOps READ TRACE] source=" + source
+                + " method=" + method + " op=" + opName + "(" + op + ")"
+                + " uid=" + uid + " package=" + pkg + " result=" + result);
+    }
+
+    /** Watch for a root-written request file; this diagnostic exists only in Injection. */
+    private static void startAppOpsReadProbeObserver() {
+        if (appOpsReadProbeObserver != null) return;
+        try {
+            FileObserver observer = new FileObserver(
+                    "/data/system/applist-hider",
+                    FileObserver.CLOSE_WRITE | FileObserver.MOVED_TO | FileObserver.CREATE) {
+                @Override
+                public void onEvent(int event, String path) {
+                    if (!"read-probe.request".equals(path)) return;
+                    Handler handler = appOpsReconcileHandler;
+                    if (handler != null) handler.post(HiderModule::consumeAppOpsReadProbeRequest);
+                }
+            };
+            observer.startWatching();
+            appOpsReadProbeObserver = observer;
+            XposedBridge.log(TAG + " AppOps read-probe trigger ready: "
+                    + APP_OPS_READ_PROBE_REQUEST);
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + " AppOps read-probe trigger unavailable: " + t);
+        }
+    }
+
+    private static void consumeAppOpsReadProbeRequest() {
+        if (!appOpsReadProbeRunning.compareAndSet(false, true)) return;
+        File request = new File(APP_OPS_READ_PROBE_REQUEST);
+        try {
+            List<String> requested = new ArrayList<>();
+            try (BufferedReader reader = new BufferedReader(new FileReader(request))) {
+                String line;
+                while ((line = reader.readLine()) != null) {
+                    line = line.trim();
+                    if (line.isEmpty() || line.startsWith("#")) continue;
+                    requested.add(line);
+                }
+            }
+            // Delete before invoking AppOps so a second write can queue another run.
+            request.delete();
+            runAppOpsReadProbe(requested);
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + " AppOps read-probe request failed: " + t);
+        } finally {
+            appOpsReadProbeRunning.set(false);
+        }
+    }
+
+    /**
+     * Request format: one "package.name|userId" per line.
+     * Calls the public service methods directly from system_server. This
+     * exercises their real internal read paths, but intentionally does not
+     * impersonate an app Binder caller.
+     */
+    private static void runAppOpsReadProbe(List<String> requested) {
+        Object service = appOpsServiceForReconciliation;
+        if (service == null || !appOpsProtectionInitialized) {
+            XposedBridge.log(TAG + " AppOps read-probe aborted: service/ops unavailable");
+            return;
+        }
+        XposedBridge.log(TAG + " [AppOps READ PROBE] BEGIN caller=system_server-direct"
+                + " targets=" + requested.size());
+        int tested = 0;
+        for (String entry : requested) {
+            String[] parts = entry.split("\\|", 2);
+            if (parts.length != 2) {
+                XposedBridge.log(TAG + " [AppOps READ PROBE] invalid target: " + entry);
+                continue;
+            }
+            String packageName = parts[0].trim();
+            int userId;
+            try {
+                userId = Integer.parseInt(parts[1].trim());
+            } catch (Throwable t) {
+                XposedBridge.log(TAG + " [AppOps READ PROBE] invalid user: " + entry);
+                continue;
+            }
+            PackageUidLookup lookup = resolvePackageUid(packageName, userId);
+            if (lookup.status != LookupStatus.FOUND || lookup.uid == null) {
+                XposedBridge.log(TAG + " [AppOps READ PROBE] UID lookup "
+                        + lookup.status + " package=" + packageName + " user=" + userId);
+                continue;
+            }
+            int uid = lookup.uid;
+            XposedBridge.log(TAG + " [AppOps READ PROBE] TARGET package=" + packageName
+                    + " user=" + userId + " uid=" + uid);
+            for (Integer opValue : PROTECTED_APP_OPS) {
+                if (opValue == null) continue;
+                int op = opValue;
+                try {
+                    Method check = findAppOpsMethod(service.getClass(), "checkOperation",
+                            int.class, int.class, String.class, String.class, boolean.class);
+                    if (check == null) {
+                        XposedBridge.log(TAG + " [AppOps READ PROBE] checkOperation signature missing");
+                    } else {
+                        Object result = check.invoke(service, op, uid, packageName, null, false);
+                        logAppOpsReadTrace("PUBLIC", "checkOperation(raw=false)",
+                                op, uid, packageName, result);
+                    }
+                } catch (Throwable t) {
+                    XposedBridge.log(TAG + " [AppOps READ PROBE] checkOperation failed op="
+                            + op + " uid=" + uid + ": " + unwrapInvocationError(t));
+                }
+
+                try {
+                    Method note = findAppOpsMethod(service.getClass(), "noteOperation",
+                            int.class, int.class, String.class, String.class,
+                            boolean.class, String.class, boolean.class);
+                    if (note == null) {
+                        XposedBridge.log(TAG + " [AppOps READ PROBE] noteOperation signature missing");
+                    } else {
+                        Object result = note.invoke(service, op, uid, packageName,
+                                null, false, null, false);
+                        logAppOpsReadTrace("PUBLIC", "noteOperation",
+                                op, uid, packageName, describeAppOpsMode(result));
+                    }
+                } catch (Throwable t) {
+                    XposedBridge.log(TAG + " [AppOps READ PROBE] noteOperation failed op="
+                            + op + " uid=" + uid + ": " + unwrapInvocationError(t));
+                }
+
+                runAppOpsStartFinishProbe(service, op, uid, packageName);
+            }
+            tested++;
+        }
+        XposedBridge.log(TAG + " [AppOps READ PROBE] END targetsTested=" + tested);
+    }
+
+    private static void runAppOpsStartFinishProbe(
+            Object service, int op, int uid, String packageName) {
+        Method start = findAppOpsMethod(service.getClass(), "startOperation",
+                android.os.IBinder.class, int.class, int.class, String.class, String.class,
+                boolean.class, boolean.class, String.class, boolean.class, int.class, int.class);
+        Method finish = findAppOpsMethod(service.getClass(), "finishOperation",
+                android.os.IBinder.class, int.class, int.class, String.class, String.class,
+                int.class, int.class);
+        if (start == null || finish == null) {
+            XposedBridge.log(TAG + " [AppOps READ PROBE] start/finish signature missing"
+                    + " start=" + (start != null) + " finish=" + (finish != null));
+            return;
+        }
+        android.os.Binder token = new android.os.Binder();
+        boolean startedAllowed = false;
+        try {
+            Object result = start.invoke(service, token, op, uid, packageName,
+                    null, false, false, null, false, 0, -1);
+            Integer mode = extractAppOpsMode(result);
+            startedAllowed = mode != null && mode == AppOpsManager.MODE_ALLOWED;
+            logAppOpsReadTrace("PUBLIC", "startOperation",
+                    op, uid, packageName, describeAppOpsMode(result));
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + " [AppOps READ PROBE] startOperation failed op="
+                    + op + " uid=" + uid + ": " + unwrapInvocationError(t));
+        } finally {
+            if (startedAllowed) {
+                try {
+                    finish.invoke(service, token, op, uid, packageName, null, 0, -1);
+                    XposedBridge.log(TAG + " [AppOps READ PROBE] finishOperation completed"
+                            + " op=" + op + " uid=" + uid + " package=" + packageName);
+                } catch (Throwable t) {
+                    XposedBridge.log(TAG + " [AppOps READ PROBE] finishOperation failed op="
+                            + op + " uid=" + uid + ": " + unwrapInvocationError(t));
+                }
+            }
+        }
+    }
+
+    private static Integer extractAppOpsMode(Object result) {
+        if (result instanceof Integer) return (Integer) result;
+        if (result == null) return null;
+        try {
+            Object mode = XposedHelpers.callMethod(result, "getOpMode");
+            return mode instanceof Integer ? (Integer) mode : null;
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static Method findAppOpsMethod(
+            Class<?> cls, String name, Class<?>... parameterTypes) {
+        for (Class<?> current = cls; current != null; current = current.getSuperclass()) {
+            try {
+                Method method = current.getDeclaredMethod(name, parameterTypes);
+                method.setAccessible(true);
+                return method;
+            } catch (NoSuchMethodException ignored) { }
+            catch (Throwable t) {
+                XposedBridge.log(TAG + " AppOps read-probe cannot access "
+                        + name + ": " + t);
+                return null;
+            }
+        }
+        return null;
+    }
+
+    private static Throwable unwrapInvocationError(Throwable error) {
+        if (error instanceof java.lang.reflect.InvocationTargetException
+                && ((java.lang.reflect.InvocationTargetException) error).getCause() != null) {
+            return ((java.lang.reflect.InvocationTargetException) error).getCause();
+        }
+        return error;
     }
 
     /**
@@ -2525,6 +2854,7 @@ public class HiderModule implements IXposedHookLoadPackage {
             }
         }
         XposedBridge.log(TAG + " AppOps reconciliation worker ready");
+        startAppOpsReadProbeObserver();
     }
 
     /** Queue a copied UID set; callers never perform AppOps writes themselves. */
