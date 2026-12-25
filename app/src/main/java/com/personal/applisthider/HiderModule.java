@@ -5,6 +5,8 @@ import java.io.FileReader;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Method;
 import java.util.AbstractSet;
+import java.util.Collections;
+import java.util.HashSet;
 import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.LinkedHashSet;
@@ -12,7 +14,9 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
+import android.app.AppOpsManager;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
@@ -54,6 +58,17 @@ public class HiderModule implements IXposedHookLoadPackage {
 
     /** PackageManager.DELETE_FAILED_INTERNAL_ERROR, @hide constant. */
     private static final int DELETE_FAILED_INTERNAL_ERROR = -1;
+
+    // AppOps protection phase 1: observe protected writes without changing legacy behavior.
+    private static final boolean LOG_ONLY = true;
+    private static final int MAX_APP_OPS_DIAGNOSTIC_LOGS = 40;
+    private static final AtomicInteger appOpsDiagnosticLogCount = new AtomicInteger(0);
+    private static final Set<Integer> PROTECTED_APP_OPS = new HashSet<>();
+    private static volatile Set<Integer> sHiddenAppOpsUids = Collections.emptySet();
+    private static volatile boolean appOpsProtectionInitialized;
+    private static volatile boolean hiddenAppOpsUidSnapshotReady;
+
+    private enum AppOpsVerdict { BLOCK, PASS, OLD_LOGIC }
 
     private static final AtomicBoolean loggedNullAppsFilterUid = new AtomicBoolean(false);
     private static final AtomicBoolean loggedIsolatedResolveError = new AtomicBoolean(false);
@@ -167,6 +182,8 @@ public class HiderModule implements IXposedHookLoadPackage {
         // by beginBoot() after a successful read.
         HookStatusStore.beginBoot();
         boolean hiddenListLoaded = HiddenListStore.reload("system_server");
+        initProtectedAppOps();
+        refreshHiddenAppOpsUidSnapshot("boot");
         XposedBridge.log(TAG + " loaded; hidden list "
                 + (hiddenListLoaded ? "available" : "UNAVAILABLE")
                 + " with " + HiddenListStore.live.size() + " package(s)");
@@ -2125,29 +2142,214 @@ public class HiderModule implements IXposedHookLoadPackage {
     // other users do not unnecessarily block this user's reset.
     // ---------------------------------------------------------------------
 
+    private static void initProtectedAppOps() {
+        String[] names = {
+                "OP_WAKE_LOCK", "OP_RUN_IN_BACKGROUND",
+                "OP_RUN_ANY_IN_BACKGROUND", "OP_START_FOREGROUND"
+        };
+        Set<Integer> resolved = new HashSet<>();
+        try {
+            for (String name : names) {
+                int op = XposedHelpers.getStaticIntField(AppOpsManager.class, name);
+                Object defaultMode = XposedHelpers.callStaticMethod(
+                        AppOpsManager.class, "opToDefaultMode", op);
+                if (!(defaultMode instanceof Integer)
+                        || ((Integer) defaultMode) != AppOpsManager.MODE_ALLOWED) {
+                    throw new IllegalStateException(name + " default mode is "
+                            + defaultMode + ", expected MODE_ALLOWED");
+                }
+                resolved.add(op);
+            }
+            PROTECTED_APP_OPS.clear();
+            PROTECTED_APP_OPS.addAll(resolved);
+            appOpsProtectionInitialized = true;
+            XposedBridge.log(TAG + " AppOps protected operations initialized: "
+                    + PROTECTED_APP_OPS);
+        } catch (Throwable t) {
+            PROTECTED_APP_OPS.clear();
+            appOpsProtectionInitialized = false;
+            XposedBridge.log(TAG + " AppOps protection disabled: operation initialization "
+                    + "or default-mode validation failed: " + t);
+        }
+    }
+
+    /**
+     * Resolve hidden package names to full per-user UIDs outside AppOps hooks.
+     * Publish a complete immutable snapshot; on any lookup failure keep the
+     * previous known-good snapshot rather than publishing partial data.
+     */
+    static void refreshHiddenAppOpsUidSnapshot(String caller) {
+        try {
+            Context context = getSystemContext();
+            if (context == null) {
+                throw new IllegalStateException("system Context unavailable");
+            }
+            Object userManager = context.getSystemService(Context.USER_SERVICE);
+            if (userManager == null) {
+                throw new IllegalStateException("UserManager unavailable");
+            }
+            Object users = XposedHelpers.callMethod(userManager, "getUsers");
+            if (!(users instanceof List) || ((List<?>) users).isEmpty()) {
+                throw new IllegalStateException("UserManager.getUsers returned no users");
+            }
+
+            Set<Integer> next = new HashSet<>();
+            for (String packageName : HiddenListStore.live) {
+                if (packageName == null || packageName.isEmpty()) continue;
+                for (Object userInfo : (List<?>) users) {
+                    if (userInfo == null) {
+                        throw new IllegalStateException("UserManager returned a null user");
+                    }
+                    int userId = XposedHelpers.getIntField(userInfo, "id");
+                    if (userId < 0) {
+                        throw new IllegalStateException("invalid user id " + userId);
+                    }
+                    PackageUidLookup lookup = resolvePackageUid(packageName, userId);
+                    if (lookup.status == LookupStatus.QUERY_ERROR) {
+                        throw new IllegalStateException("UID lookup failed for "
+                                + packageName + " user=" + userId);
+                    }
+                    if (lookup.status == LookupStatus.FOUND && lookup.uid != null) {
+                        next.add(lookup.uid);
+                    }
+                }
+            }
+
+            Set<Integer> published = Collections.unmodifiableSet(next);
+            sHiddenAppOpsUids = published;
+            hiddenAppOpsUidSnapshotReady = true;
+            XposedBridge.log(TAG + " AppOps hidden-UID snapshot updated by " + caller
+                    + ": " + published.size() + " UID(s) from "
+                    + HiddenListStore.live.size() + " hidden package(s)");
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + " AppOps hidden-UID snapshot refresh failed (" + caller
+                    + "); retaining " + sHiddenAppOpsUids.size()
+                    + " UID(s): " + t);
+        }
+    }
+
+    private static boolean isProtectedAppOp(int code, int uid) throws Throwable {
+        if (!appOpsProtectionInitialized || !hiddenAppOpsUidSnapshotReady
+                || !sHiddenAppOpsUids.contains(uid)) {
+            return false;
+        }
+        Object switchOp = XposedHelpers.callStaticMethod(
+                AppOpsManager.class, "opToSwitch", code);
+        return switchOp instanceof Integer
+                && PROTECTED_APP_OPS.contains((Integer) switchOp);
+    }
+
+    private static AppOpsVerdict decideAppOpsWrite(
+            int code, int uid, int mode, int callingPid) throws Throwable {
+        if (!isProtectedAppOp(code, uid)) return AppOpsVerdict.OLD_LOGIC;
+        if (mode != AppOpsManager.MODE_ALLOWED) return AppOpsVerdict.BLOCK;
+        return callingPid == android.os.Process.myPid()
+                ? AppOpsVerdict.PASS : AppOpsVerdict.OLD_LOGIC;
+    }
+
+    private static void logProtectedAppOpsWrite(
+            int code, int uid, int mode, int callingPid, int callingUid) {
+        int count = appOpsDiagnosticLogCount.incrementAndGet();
+        if (count > MAX_APP_OPS_DIAGNOSTIC_LOGS) {
+            if (count == MAX_APP_OPS_DIAGNOSTIC_LOGS + 1) {
+                XposedBridge.log(TAG + " AppOps diagnostic log limit reached; "
+                        + "further protected-write stack traces suppressed");
+            }
+            return;
+        }
+        String stack = android.util.Log.getStackTraceString(
+                new Throwable("AppOps protected write attempt"));
+        XposedBridge.log(TAG + " [AppOps LOG_ONLY] BLOCK candidate"
+                + " op=" + code + " uid=" + uid + " mode=" + mode
+                + " pid=" + callingPid + " callerUid=" + callingUid
+                + "\n" + stack);
+    }
+
+    private static boolean hasExpectedSetUidModeSignature(Method method) {
+        Class<?>[] p = method.getParameterTypes();
+        return method.getReturnType() == void.class
+                && ((p.length == 3 && p[0] == int.class
+                        && p[1] == int.class && p[2] == int.class)
+                    || (p.length == 4 && p[0] == int.class
+                        && p[1] == int.class && p[2] == int.class
+                        && "IAppOpsCallback".equals(p[3].getSimpleName())));
+    }
+
+    private static boolean hasExpectedSetModeSignature(Method method) {
+        Class<?>[] p = method.getParameterTypes();
+        return method.getReturnType() == void.class
+                && ((p.length == 4 && p[0] == int.class
+                        && p[1] == int.class && p[2] == String.class
+                        && p[3] == int.class)
+                    || (p.length == 5 && p[0] == int.class
+                        && p[1] == int.class && p[2] == String.class
+                        && p[3] == int.class
+                        && "IAppOpsCallback".equals(p[4].getSimpleName())));
+    }
+
     private void hookAppOps(XC_LoadPackage.LoadPackageParam lpparam, Set<String> hidden) {
         HookStatusStore.begin("AppOpsService");
         try {
             Class<?> cls = XposedHelpers.findClass(
                     "com.android.server.appop.AppOpsService", lpparam.classLoader);
-            int count = 0;
-            int setModeCount = 0, setUidModeCount = 0, resetCount = 0;
 
+            int declaredSetUidMode = 0, expectedSetUidMode = 0;
+            int declaredSetMode = 0, expectedSetMode = 0;
+            int resetCount = 0;
             for (Method method : cls.getDeclaredMethods()) {
-                String name = method.getName();
-                boolean isSetMode = "setMode".equals(name);
-                boolean isSetUidMode = "setUidMode".equals(name);
-                boolean isReset = "resetAllModes".equals(name);
-                if (!isSetMode && !isSetUidMode && !isReset) continue;
+                if ("setUidMode".equals(method.getName())) {
+                    declaredSetUidMode++;
+                    if (hasExpectedSetUidModeSignature(method)) expectedSetUidMode++;
+                } else if ("setMode".equals(method.getName())) {
+                    declaredSetMode++;
+                    if (hasExpectedSetModeSignature(method)) expectedSetMode++;
+                } else if ("resetAllModes".equals(method.getName())) {
+                    resetCount++;
+                }
+            }
 
-                XposedBridge.hookMethod(method, new XC_MethodHook() {
+            // The Android 12 firmware contract has exactly two overloads per setter.
+            // If it differs, do not guess argument positions or install partial hooks.
+            boolean signaturesMatch = declaredSetUidMode == 2 && expectedSetUidMode == 2
+                    && declaredSetMode == 2 && expectedSetMode == 2;
+            int setUidModeCount = 0, setModeCount = 0, systemReadyCount = 0;
+            if (signaturesMatch) {
+                XC_MethodHook setterHook = new XC_MethodHook() {
                     @Override
                     protected void beforeHookedMethod(MethodHookParam param) {
+                        Method method = (Method) param.method;
+                        boolean isSetUidMode = "setUidMode".equals(method.getName());
+                        try {
+                            int code = (Integer) param.args[0];
+                            int uid = (Integer) param.args[1];
+                            int mode = (Integer) param.args[isSetUidMode ? 2 : 3];
+                            int callingPid = Binder.getCallingPid();
+                            int callingUid = Binder.getCallingUid();
+                            AppOpsVerdict verdict = decideAppOpsWrite(
+                                    code, uid, mode, callingPid);
+                            if (verdict == AppOpsVerdict.BLOCK) {
+                                logProtectedAppOpsWrite(
+                                        code, uid, mode, callingPid, callingUid);
+                                if (!LOG_ONLY) {
+                                    param.setResult(null);
+                                    return;
+                                }
+                            } else if (verdict == AppOpsVerdict.PASS && !LOG_ONLY) {
+                                return;
+                            }
+                        } catch (Throwable t) {
+                            // Phase 1 is diagnostic only: a decision failure must preserve
+                            // the exact legacy enforcement path below.
+                            XposedBridge.log(TAG + " AppOps diagnostic decision failed; "
+                                    + "continuing legacy logic: " + t);
+                        }
+
                         try {
                             maybeInjectFailClosedTest(param);
-                            if (Binder.getCallingUid() == 0) return; // root allowed
-                            // Calls made locally by system_server (including permission-policy
-                            // synchronization) are trusted; Settings remains an external caller.
+                            if (Binder.getCallingUid() == 0) return; // legacy root behavior
+                            // Preserve the pre-existing system_server PID exemption for
+                            // OLD_LOGIC operations. Protected operations are only observed
+                            // above during this LOG_ONLY phase.
                             if (isSetUidMode
                                     && Binder.getCallingPid() == android.os.Process.myPid()) {
                                 return;
@@ -2155,16 +2357,6 @@ public class HiderModule implements IXposedHookLoadPackage {
 
                             String packageName = firstStringArg(param.args);
                             if (packageName == null && isSetUidMode) {
-                                // setUidMode is UID-wide and supplies no package name. If any
-                                // package under that UID is hidden, block the shared change
-                                // rather than guessing which sibling the caller intended.
-                                // This intentionally favors protecting the hidden package;
-                                // a package-specific virtual mode cannot be inferred here.
-                                // setUidMode(int code, int uid, int mode): the uid is
-                                // the SECOND int argument, not the first (that one is
-                                // the op code) — using the first int resolved the
-                                // wrong thing (or nothing) and never matched a hidden
-                                // package's uid.
                                 Integer uid = secondIntArg(param.args);
                                 HiddenPackageLookup lookup = uid == null
                                         ? new HiddenPackageLookup(LookupStatus.QUERY_ERROR, null)
@@ -2179,73 +2371,115 @@ public class HiderModule implements IXposedHookLoadPackage {
                                 maybeInjectFailClosedTest(param, packageName);
                             }
 
-                            if (packageName == null) {
-                                if (isReset) {
-                                    Integer userId = firstIntArg(param.args);
-                                    if (userId == null) {
-                                        throw new IllegalStateException(
-                                                "resetAllModes userId argument is unavailable");
-                                    }
+                            if (packageName == null) return;
+                            if (!isEnforcementHiddenPackage(packageName, hidden)) return;
 
-                                    // Normalize special user selectors before looking up packages.
-                                    // USER_CURRENT must resolve to a concrete foreground user;
-                                    // USER_ALL must enumerate every existing user. Unknown or
-                                    // failed resolution throws and is blocked by the outer catch.
-                                    int[] targetUsers = resolveAppOpsResetUserIds(userId);
-                                    for (int targetUser : targetUsers) {
-                                        for (String hiddenPackage : hidden) {
-                                            if (hiddenPackage == null) continue;
-                                            PackageUidLookup lookup =
-                                                    resolvePackageUid(hiddenPackage, targetUser);
-                                            if (lookup.status == LookupStatus.QUERY_ERROR) {
-                                                XposedBridge.log(TAG + " blocked whole-user "
-                                                        + "resetAllModes because hidden-package "
-                                                        + "lookup failed for " + hiddenPackage
-                                                        + " (user=" + targetUser + ")");
-                                                param.setResult(null);
-                                                return;
-                                            }
-                                            if (lookup.status == LookupStatus.FOUND) {
-                                                XposedBridge.log(TAG + " blocked whole-user "
-                                                        + "resetAllModes (requestedUser=" + userId
-                                                        + ", resolvedUser=" + targetUser
-                                                        + ") because hidden package "
-                                                        + hiddenPackage + " is installed");
-                                                param.setResult(null);
-                                                return;
-                                            }
+                            XposedBridge.log(TAG + " blocked " + method.getName() + " on "
+                                    + packageName + " from uid=" + Binder.getCallingUid());
+                            param.setResult(null);
+                        } catch (Throwable t) {
+                            XposedBridge.log(TAG + " " + method.getName()
+                                    + " enforcement check failed; blocking: " + t);
+                            setEnforcementBlockedResult(param);
+                        }
+                    }
+                };
+
+                setUidModeCount = XposedBridge.hookAllMethods(
+                        cls, "setUidMode", setterHook).size();
+                setModeCount = XposedBridge.hookAllMethods(
+                        cls, "setMode", setterHook).size();
+            } else {
+                XposedBridge.log(TAG + " AppOps setter signature mismatch; expected exactly "
+                        + "setUidMode(3 args + IAppOpsCallback overload) and "
+                        + "setMode(4 args + IAppOpsCallback overload), found setUidMode="
+                        + declaredSetUidMode + "/" + expectedSetUidMode
+                        + ", setMode=" + declaredSetMode + "/" + expectedSetMode
+                        + "; setter hooks not installed");
+            }
+
+            // Keep the existing resetAllModes protection unchanged.
+            for (Method method : cls.getDeclaredMethods()) {
+                if (!"resetAllModes".equals(method.getName())) continue;
+                XposedBridge.hookMethod(method, new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) {
+                        try {
+                            maybeInjectFailClosedTest(param);
+                            if (Binder.getCallingUid() == 0) return;
+                            String packageName = firstStringArg(param.args);
+                            if (packageName == null) {
+                                Integer userId = firstIntArg(param.args);
+                                if (userId == null) {
+                                    throw new IllegalStateException(
+                                            "resetAllModes userId argument is unavailable");
+                                }
+                                int[] targetUsers = resolveAppOpsResetUserIds(userId);
+                                for (int targetUser : targetUsers) {
+                                    for (String hiddenPackage : hidden) {
+                                        if (hiddenPackage == null) continue;
+                                        PackageUidLookup lookup =
+                                                resolvePackageUid(hiddenPackage, targetUser);
+                                        if (lookup.status == LookupStatus.QUERY_ERROR) {
+                                            XposedBridge.log(TAG + " blocked whole-user "
+                                                    + "resetAllModes because hidden-package "
+                                                    + "lookup failed for " + hiddenPackage
+                                                    + " (user=" + targetUser + ")");
+                                            param.setResult(null);
+                                            return;
+                                        }
+                                        if (lookup.status == LookupStatus.FOUND) {
+                                            XposedBridge.log(TAG + " blocked whole-user "
+                                                    + "resetAllModes (requestedUser=" + userId
+                                                    + ", resolvedUser=" + targetUser
+                                                    + ") because hidden package "
+                                                    + hiddenPackage + " is installed");
+                                            param.setResult(null);
+                                            return;
                                         }
                                     }
                                 }
                                 return;
                             }
                             if (!isEnforcementHiddenPackage(packageName, hidden)) return;
-
-                            XposedBridge.log(TAG + " blocked " + name + " on " + packageName
+                            XposedBridge.log(TAG + " blocked resetAllModes on " + packageName
                                     + " from uid=" + Binder.getCallingUid());
                             param.setResult(null);
                         } catch (Throwable t) {
-                            XposedBridge.log(TAG + " " + name
-                                    + " enforcement check failed; blocking: " + t);
+                            XposedBridge.log(TAG + " resetAllModes enforcement check failed; "
+                                    + "blocking: " + t);
                             setEnforcementBlockedResult(param);
                         }
                     }
                 });
-                count++;
-                if (isSetMode) setModeCount++;
-                if (isSetUidMode) setUidModeCount++;
-                if (isReset) resetCount++;
             }
-            HookStatusStore.record("AppOpsService",
-                    setModeCount > 0 && setUidModeCount > 0 && resetCount > 0,
-                    "setMode=" + setModeCount + ", setUidMode=" + setUidModeCount
-                            + ", resetAllModes=" + resetCount);
-            XposedBridge.log(TAG + " AppOpsService hooks: setMode/setUidMode/resetAllModes="
-                    + count);
-            if (count == 0) {
-                XposedBridge.log(TAG
-                        + " WARNING: setMode/setUidMode/resetAllModes not found on this build");
-            }
+
+            // The snapshot is refreshed once PackageManager is ready. This is
+            // not reconciliation; it only updates the phase-1 diagnostic UID set.
+            systemReadyCount = XposedBridge.hookAllMethods(
+                    cls, "systemReady", new XC_MethodHook() {
+                        @Override
+                        protected void afterHookedMethod(MethodHookParam param) {
+                            refreshHiddenAppOpsUidSnapshot("AppOpsService.systemReady");
+                        }
+                    }).size();
+
+            boolean resetInstalled = resetCount > 0;
+            boolean hooksInstalled = appOpsProtectionInitialized
+                    && signaturesMatch && setUidModeCount == 2 && setModeCount == 2
+                    && resetInstalled && systemReadyCount > 0;
+            HookStatusStore.record("AppOpsService", hooksInstalled,
+                    "phase=1-LOG_ONLY, LOG_ONLY=" + LOG_ONLY
+                            + ", setUidMode=" + setUidModeCount + "/2"
+                            + ", setMode=" + setModeCount + "/2"
+                            + ", resetAllModes=" + resetCount
+                            + ", systemReady=" + systemReadyCount
+                            + ", opsInitialized=" + appOpsProtectionInitialized);
+            XposedBridge.log(TAG + " AppOpsService phase-1 hooks: setUidMode="
+                    + setUidModeCount + "/2, setMode=" + setModeCount + "/2"
+                    + ", resetAllModes=" + resetCount
+                    + ", systemReady=" + systemReadyCount
+                    + ", LOG_ONLY=" + LOG_ONLY);
         } catch (Throwable t) {
             HookStatusStore.record("AppOpsService", false,
                     "installation error: " + t.getClass().getSimpleName());
