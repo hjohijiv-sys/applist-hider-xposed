@@ -25,6 +25,8 @@ import android.content.pm.PackageInstaller;
 import android.content.pm.PackageManager;
 import android.content.pm.VersionedPackage;
 import android.os.Binder;
+import android.os.Handler;
+import android.os.HandlerThread;
 
 import de.robv.android.xposed.IXposedHookLoadPackage;
 import de.robv.android.xposed.XC_MethodHook;
@@ -59,7 +61,7 @@ public class HiderModule implements IXposedHookLoadPackage {
     /** PackageManager.DELETE_FAILED_INTERNAL_ERROR, @hide constant. */
     private static final int DELETE_FAILED_INTERNAL_ERROR = -1;
 
-    // AppOps protection phase 2: enforce protected writes for hidden UIDs.
+    // AppOps protection phase 3: enforce protected writes and reconcile hidden UIDs.
     private static final boolean LOG_ONLY = false;
     private static final int MAX_APP_OPS_DIAGNOSTIC_LOGS = 40;
     private static final AtomicInteger appOpsDiagnosticLogCount = new AtomicInteger(0);
@@ -67,6 +69,10 @@ public class HiderModule implements IXposedHookLoadPackage {
     private static volatile Set<Integer> sHiddenAppOpsUids = Collections.emptySet();
     private static volatile boolean appOpsProtectionInitialized;
     private static volatile boolean hiddenAppOpsUidSnapshotReady;
+    private static volatile Object appOpsServiceForReconciliation;
+    private static volatile Handler appOpsReconcileHandler;
+    private static final Object appOpsReconcileInitLock = new Object();
+    private static final AtomicBoolean appOpsBootReconciliationScheduled = new AtomicBoolean(false);
 
     private enum AppOpsVerdict { BLOCK, PASS, OLD_LOGIC }
 
@@ -2215,9 +2221,18 @@ public class HiderModule implements IXposedHookLoadPackage {
                 }
             }
 
+            Set<Integer> previous = sHiddenAppOpsUids;
             Set<Integer> published = Collections.unmodifiableSet(next);
             sHiddenAppOpsUids = published;
             hiddenAppOpsUidSnapshotReady = true;
+            if ("HiddenListWatcher".equals(caller)) {
+                Set<Integer> newlyHiddenUids = new HashSet<>(next);
+                newlyHiddenUids.removeAll(previous);
+                if (!newlyHiddenUids.isEmpty()) {
+                    scheduleHiddenAppOpsReconciliation(newlyHiddenUids,
+                            "hidden-list reload");
+                }
+            }
             XposedBridge.log(TAG + " AppOps hidden-UID snapshot updated by " + caller
                     + ": " + published.size() + " UID(s) from "
                     + HiddenListStore.live.size() + " hidden package(s)");
@@ -2453,36 +2468,184 @@ public class HiderModule implements IXposedHookLoadPackage {
                 });
             }
 
-            // The UID snapshot is refreshed once PackageManager is ready. Full
-            // AppOps reconciliation is deliberately deferred to phase 3.
+            // Capture the live AppOpsService instance and prepare a dedicated
+            // worker. UID resolution and setter calls never run in AppOps hooks.
             systemReadyCount = XposedBridge.hookAllMethods(
                     cls, "systemReady", new XC_MethodHook() {
                         @Override
                         protected void afterHookedMethod(MethodHookParam param) {
+                            captureAppOpsServiceForReconciliation(param.thisObject);
                             refreshHiddenAppOpsUidSnapshot("AppOpsService.systemReady");
                         }
                     }).size();
 
+            int bootPhaseCount = hookAppOpsBootCompleted(lpparam.classLoader);
             boolean resetInstalled = resetCount > 0;
             boolean hooksInstalled = appOpsProtectionInitialized
                     && signaturesMatch && setUidModeCount == 2 && setModeCount == 2
-                    && resetInstalled && systemReadyCount > 0;
+                    && resetInstalled && systemReadyCount > 0 && bootPhaseCount == 1;
             HookStatusStore.record("AppOpsService", hooksInstalled,
-                    "phase=2-ENFORCEMENT, LOG_ONLY=" + LOG_ONLY
+                    "phase=3-RECONCILIATION, LOG_ONLY=" + LOG_ONLY
                             + ", setUidMode=" + setUidModeCount + "/2"
                             + ", setMode=" + setModeCount + "/2"
                             + ", resetAllModes=" + resetCount
                             + ", systemReady=" + systemReadyCount
+                            + ", bootCompleted=" + bootPhaseCount
                             + ", opsInitialized=" + appOpsProtectionInitialized);
-            XposedBridge.log(TAG + " AppOpsService phase-2 hooks: setUidMode="
+            XposedBridge.log(TAG + " AppOpsService phase-3 hooks: setUidMode="
                     + setUidModeCount + "/2, setMode=" + setModeCount + "/2"
                     + ", resetAllModes=" + resetCount
                     + ", systemReady=" + systemReadyCount
+                    + ", bootCompleted=" + bootPhaseCount
                     + ", LOG_ONLY=" + LOG_ONLY);
         } catch (Throwable t) {
             HookStatusStore.record("AppOpsService", false,
                     "installation error: " + t.getClass().getSimpleName());
             XposedBridge.log(TAG + " failed to hook AppOpsService: " + t);
+        }
+    }
+
+    /**
+     * Capture AppOpsService after systemReady and create a dedicated worker.
+     * Reconciliation must never execute under AppOps locks or inside setter hooks.
+     */
+    private static void captureAppOpsServiceForReconciliation(Object service) {
+        if (service == null) {
+            XposedBridge.log(TAG + " AppOps reconciliation: systemReady supplied null service");
+            return;
+        }
+        appOpsServiceForReconciliation = service;
+        if (appOpsReconcileHandler == null) {
+            synchronized (appOpsReconcileInitLock) {
+                if (appOpsReconcileHandler == null) {
+                    HandlerThread thread = new HandlerThread("AppListHiderAppOpsReconciler");
+                    thread.start();
+                    appOpsReconcileHandler = new Handler(thread.getLooper());
+                }
+            }
+        }
+        XposedBridge.log(TAG + " AppOps reconciliation worker ready");
+    }
+
+    /** Queue a copied UID set; callers never perform AppOps writes themselves. */
+    private static void scheduleHiddenAppOpsReconciliation(
+            Set<Integer> uids, String reason) {
+        Handler handler = appOpsReconcileHandler;
+        if (handler == null || uids == null || uids.isEmpty()) {
+            if (uids != null && !uids.isEmpty()) {
+                XposedBridge.log(TAG + " AppOps reconciliation deferred (worker unavailable), "
+                        + "reason=" + reason + ", uidCount=" + uids.size());
+            }
+            return;
+        }
+        final Set<Integer> requested = new HashSet<>(uids);
+        handler.post(() -> reconcileHiddenAppOpsUids(requested, reason));
+    }
+
+    /** Run on the dedicated worker, with an independent failure boundary per write. */
+    private static void reconcileHiddenAppOpsUids(Set<Integer> uids, String reason) {
+        Object service = appOpsServiceForReconciliation;
+        if (service == null || !appOpsProtectionInitialized) {
+            XposedBridge.log(TAG + " AppOps reconciliation skipped: service/ops unavailable; "
+                    + "reason=" + reason);
+            return;
+        }
+
+        int uidWrites = 0;
+        int packageWrites = 0;
+        int failures = 0;
+        for (Integer uidValue : uids) {
+            if (uidValue == null || !sHiddenAppOpsUids.contains(uidValue)) continue;
+            int uid = uidValue;
+            PackageNamesLookup packages = resolvePackagesForUid(uid);
+            if (packages.status == LookupStatus.QUERY_ERROR) {
+                XposedBridge.log(TAG + " AppOps reconciliation package lookup failed for uid="
+                        + uid + "; UID-level reconciliation will continue");
+                failures++;
+            }
+
+            for (Integer opValue : PROTECTED_APP_OPS) {
+                if (opValue == null) continue;
+                int op = opValue;
+                try {
+                    XposedHelpers.callMethod(service, "setUidMode",
+                            op, uid, AppOpsManager.MODE_ALLOWED);
+                    uidWrites++;
+                } catch (Throwable t) {
+                    failures++;
+                    XposedBridge.log(TAG + " AppOps reconciliation setUidMode failed: op="
+                            + op + " uid=" + uid + ": " + t);
+                }
+
+                if (packages.status != LookupStatus.FOUND) continue;
+                for (String packageName : packages.packageNames) {
+                    if (packageName == null || packageName.isEmpty()) continue;
+                    try {
+                        XposedHelpers.callMethod(service, "setMode",
+                                op, uid, packageName, AppOpsManager.MODE_ALLOWED);
+                        packageWrites++;
+                    } catch (Throwable t) {
+                        failures++;
+                        XposedBridge.log(TAG + " AppOps reconciliation setMode failed: op="
+                                + op + " uid=" + uid + " package=" + packageName + ": " + t);
+                    }
+                }
+            }
+        }
+        XposedBridge.log(TAG + " AppOps reconciliation finished: reason=" + reason
+                + ", uidCount=" + uids.size() + ", uidWrites=" + uidWrites
+                + ", packageWrites=" + packageWrites + ", failures=" + failures);
+    }
+
+    /** Hook the exact Android 12 SystemServiceManager boot-phase signature. */
+    private static int hookAppOpsBootCompleted(ClassLoader classLoader) {
+        try {
+            Class<?> cls = XposedHelpers.findClass(
+                    "com.android.server.SystemServiceManager", classLoader);
+            int matching = 0;
+            for (Method method : cls.getDeclaredMethods()) {
+                Class<?>[] types = method.getParameterTypes();
+                if ("startBootPhase".equals(method.getName())
+                        && method.getReturnType() == void.class
+                        && types.length == 2
+                        && "com.android.server.utils.TimingsTraceAndSlog"
+                                .equals(types[0].getName())
+                        && types[1] == int.class) {
+                    matching++;
+                }
+            }
+            if (matching != 1) {
+                XposedBridge.log(TAG + " AppOps reconciliation boot-phase hook not installed: "
+                        + "expected one startBootPhase(TimingsTraceAndSlog,int), found "
+                        + matching);
+                return 0;
+            }
+
+            int hooked = XposedBridge.hookAllMethods(cls, "startBootPhase",
+                    new XC_MethodHook() {
+                        @Override
+                        protected void afterHookedMethod(MethodHookParam param) {
+                            if (param.args.length < 2 || !(param.args[1] instanceof Integer)
+                                    || ((Integer) param.args[1]) != 1000) return;
+                            if (!appOpsBootReconciliationScheduled.compareAndSet(false, true)) {
+                                return;
+                            }
+                            Set<Integer> current = sHiddenAppOpsUids;
+                            scheduleHiddenAppOpsReconciliation(current,
+                                    "PHASE_BOOT_COMPLETED");
+                        }
+                    }).size();
+            if (hooked != 1) {
+                XposedBridge.log(TAG + " AppOps reconciliation boot-phase hook count mismatch: "
+                        + hooked + "/1");
+                return 0;
+            }
+            XposedBridge.log(TAG + " AppOps reconciliation hooked "
+                    + "startBootPhase(TimingsTraceAndSlog,int)");
+            return hooked;
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + " AppOps reconciliation boot-phase hook failed: " + t);
+            return 0;
         }
     }
 
