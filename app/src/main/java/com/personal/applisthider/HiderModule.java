@@ -2640,7 +2640,7 @@ public class HiderModule implements IXposedHookLoadPackage {
         try {
             FileObserver observer = new FileObserver(
                     "/data/system/applist-hider",
-                    FileObserver.CLOSE_WRITE | FileObserver.MOVED_TO | FileObserver.CREATE) {
+                    FileObserver.CLOSE_WRITE | FileObserver.MOVED_TO) {
                 @Override
                 public void onEvent(int event, String path) {
                     if (!"read-probe.request".equals(path)) return;
@@ -2717,8 +2717,18 @@ public class HiderModule implements IXposedHookLoadPackage {
                 continue;
             }
             int uid = lookup.uid;
+            String suspended = "unknown";
+            try {
+                Context context = getSystemContext();
+                if (context != null) {
+                    suspended = String.valueOf(context.getPackageManager()
+                            .isPackageSuspendedForUser(packageName, userId));
+                }
+            } catch (Throwable t) {
+                suspended = "query-failed:" + t.getClass().getSimpleName();
+            }
             XposedBridge.log(TAG + " [AppOps READ PROBE] TARGET package=" + packageName
-                    + " user=" + userId + " uid=" + uid);
+                    + " user=" + userId + " uid=" + uid + " suspended=" + suspended);
             for (Integer opValue : PROTECTED_APP_OPS) {
                 if (opValue == null) continue;
                 int op = opValue;
