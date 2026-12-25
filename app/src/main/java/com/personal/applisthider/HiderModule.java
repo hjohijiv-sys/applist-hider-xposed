@@ -2740,11 +2740,11 @@ public class HiderModule implements IXposedHookLoadPackage {
                 int op = opValue;
                 try {
                     Method check = findAppOpsMethod(service.getClass(), "checkOperation",
-                            int.class, int.class, String.class, String.class, boolean.class);
+                            int.class, int.class, String.class);
                     if (check == null) {
-                        XposedBridge.log(TAG + " [AppOps READ PROBE] checkOperation signature missing");
+                        XposedBridge.log(TAG + " [AppOps READ PROBE] checkOperation(int,int,String) missing");
                     } else {
-                        Object result = check.invoke(service, op, uid, packageName, null, false);
+                        Object result = check.invoke(service, op, uid, packageName);
                         logAppOpsReadTrace("PUBLIC", "checkOperation(raw=false)",
                                 op, uid, packageName, result);
                     }
@@ -2802,18 +2802,10 @@ public class HiderModule implements IXposedHookLoadPackage {
     private static void runCheckOperationRawProbe(
             Object service, int op, int uid, String packageName) {
         Method raw = findAppOpsMethod(service.getClass(), "checkOperationRaw",
-                int.class, int.class, String.class, String.class);
-        Object[] args;
-        if (raw != null) {
-            args = new Object[] {op, uid, packageName, null};
-        } else {
-            raw = findAppOpsMethod(service.getClass(), "checkOperationRaw",
-                    int.class, int.class, String.class, String.class, boolean.class);
-            if (raw == null) return;
-            args = new Object[] {op, uid, packageName, null, true};
-        }
+                int.class, int.class, String.class);
+        if (raw == null) return;
         try {
-            Object result = raw.invoke(service, args);
+            Object result = raw.invoke(service, op, uid, packageName);
             logAppOpsReadTrace("PUBLIC", "checkOperationRaw",
                     op, uid, packageName, result);
         } catch (Throwable t) {
