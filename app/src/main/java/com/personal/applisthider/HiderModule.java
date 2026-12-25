@@ -1,6 +1,7 @@
 package com.personal.applisthider;
 
 import java.io.BufferedReader;
+import java.io.File;
 import java.io.FileReader;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Method;
@@ -2693,6 +2694,7 @@ public class HiderModule implements IXposedHookLoadPackage {
         }
         XposedBridge.log(TAG + " [AppOps READ PROBE] BEGIN caller=system_server-direct"
                 + " targets=" + requested.size());
+        logCheckOperationRawAvailability(service.getClass());
         int tested = 0;
         for (String entry : requested) {
             String[] parts = entry.split("\\|", 2);
@@ -2735,6 +2737,8 @@ public class HiderModule implements IXposedHookLoadPackage {
                             + op + " uid=" + uid + ": " + unwrapInvocationError(t));
                 }
 
+                runCheckOperationRawProbe(service, op, uid, packageName);
+
                 try {
                     Method note = findAppOpsMethod(service.getClass(), "noteOperation",
                             int.class, int.class, String.class, String.class,
@@ -2757,6 +2761,49 @@ public class HiderModule implements IXposedHookLoadPackage {
             tested++;
         }
         XposedBridge.log(TAG + " [AppOps READ PROBE] END targetsTested=" + tested);
+    }
+
+
+    private static void logCheckOperationRawAvailability(Class<?> serviceClass) {
+        boolean found = false;
+        for (Class<?> current = serviceClass; current != null; current = current.getSuperclass()) {
+            for (Method method : current.getDeclaredMethods()) {
+                if (!"checkOperationRaw".equals(method.getName())) continue;
+                found = true;
+                StringBuilder signature = new StringBuilder();
+                for (Class<?> type : method.getParameterTypes()) {
+                    if (signature.length() > 0) signature.append(",");
+                    signature.append(type.getSimpleName());
+                }
+                XposedBridge.log(TAG + " [AppOps READ PROBE] checkOperationRaw found: "
+                        + method.getReturnType().getSimpleName() + "(" + signature + ")");
+            }
+        }
+        if (!found) XposedBridge.log(TAG
+                + " [AppOps READ PROBE] checkOperationRaw not present on this firmware");
+    }
+
+    private static void runCheckOperationRawProbe(
+            Object service, int op, int uid, String packageName) {
+        Method raw = findAppOpsMethod(service.getClass(), "checkOperationRaw",
+                int.class, int.class, String.class, String.class);
+        Object[] args;
+        if (raw != null) {
+            args = new Object[] {op, uid, packageName, null};
+        } else {
+            raw = findAppOpsMethod(service.getClass(), "checkOperationRaw",
+                    int.class, int.class, String.class, String.class, boolean.class);
+            if (raw == null) return;
+            args = new Object[] {op, uid, packageName, null, true};
+        }
+        try {
+            Object result = raw.invoke(service, args);
+            logAppOpsReadTrace("PUBLIC", "checkOperationRaw",
+                    op, uid, packageName, result);
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + " [AppOps READ PROBE] checkOperationRaw failed op="
+                    + op + " uid=" + uid + ": " + unwrapInvocationError(t));
+        }
     }
 
     private static void runAppOpsStartFinishProbe(
