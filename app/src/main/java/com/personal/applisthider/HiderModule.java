@@ -59,10 +59,9 @@ public class HiderModule implements IXposedHookLoadPackage {
     /** PackageManager.DELETE_FAILED_INTERNAL_ERROR, @hide constant. */
     private static final int DELETE_FAILED_INTERNAL_ERROR = -1;
 
-    // AppOps protection phase 3: enforce protected writes and reconcile hidden UIDs.
-    private static final boolean LOG_ONLY = false;
-    private static final int MAX_APP_OPS_DIAGNOSTIC_LOGS = 40;
-    private static final AtomicInteger appOpsDiagnosticLogCount = new AtomicInteger(0);
+    // AppOps protection: enforce protected writes and reconcile hidden UIDs.
+    private static final int MAX_APP_OPS_BLOCK_LOGS = 40;
+    private static final AtomicInteger appOpsBlockLogCount = new AtomicInteger(0);
     private static final Set<Integer> PROTECTED_APP_OPS = new HashSet<>();
     private static volatile Set<Integer> sHiddenAppOpsUids = Collections.emptySet();
     private static volatile boolean appOpsProtectionInitialized;
@@ -1881,10 +1880,10 @@ public class HiderModule implements IXposedHookLoadPackage {
 
     private static void logProtectedAppOpsWrite(
             int code, int uid, int mode, int callingPid, int callingUid) {
-        int count = appOpsDiagnosticLogCount.incrementAndGet();
-        if (count > MAX_APP_OPS_DIAGNOSTIC_LOGS) {
-            if (count == MAX_APP_OPS_DIAGNOSTIC_LOGS + 1) {
-                XposedBridge.log(TAG + " AppOps diagnostic log limit reached; "
+        int count = appOpsBlockLogCount.incrementAndGet();
+        if (count > MAX_APP_OPS_BLOCK_LOGS) {
+            if (count == MAX_APP_OPS_BLOCK_LOGS + 1) {
+                XposedBridge.log(TAG + " AppOps block log limit reached; "
                         + "further protected-write stack traces suppressed");
             }
             return;
@@ -1962,11 +1961,9 @@ public class HiderModule implements IXposedHookLoadPackage {
                             if (verdict == AppOpsVerdict.BLOCK) {
                                 logProtectedAppOpsWrite(
                                         code, uid, mode, callingPid, callingUid);
-                                if (!LOG_ONLY) {
-                                    param.setResult(null);
-                                    return;
-                                }
-                            } else if (verdict == AppOpsVerdict.PASS && !LOG_ONLY) {
+                                param.setResult(null);
+                                return;
+                            } else if (verdict == AppOpsVerdict.PASS) {
                                 return;
                             }
                         } catch (Throwable t) {
@@ -1978,8 +1975,7 @@ public class HiderModule implements IXposedHookLoadPackage {
                         try {
                             if (Binder.getCallingUid() == 0) return; // legacy root behavior
                             // Preserve the pre-existing system_server PID exemption for
-                            // OLD_LOGIC operations. Protected operations are only observed
-                            // above during this LOG_ONLY phase.
+                            // operations outside the protected AppOps set.
                             if (isSetUidMode
                                     && Binder.getCallingPid() == android.os.Process.myPid()) {
                                 return;
@@ -2099,7 +2095,7 @@ public class HiderModule implements IXposedHookLoadPackage {
                     && signaturesMatch && setUidModeCount == 2 && setModeCount == 2
                     && resetInstalled && systemReadyCount > 0 && bootPhaseCount == 1;
             HookStatusStore.record("AppOpsService", hooksInstalled,
-                    "phase=3-RECONCILIATION, LOG_ONLY=" + LOG_ONLY
+                    "phase=2-ENFORCEMENT+3-RECONCILIATION"
                             + ", setUidMode=" + setUidModeCount + "/2"
                             + ", setMode=" + setModeCount + "/2"
                             + ", resetAllModes=" + resetCount
@@ -2111,7 +2107,7 @@ public class HiderModule implements IXposedHookLoadPackage {
                     + ", resetAllModes=" + resetCount
                     + ", systemReady=" + systemReadyCount
                     + ", bootCompleted=" + bootPhaseCount
-                    + ", LOG_ONLY=" + LOG_ONLY);
+                    + ", enforcement=true");
         } catch (Throwable t) {
             HookStatusStore.record("AppOpsService", false,
                     "installation error: " + t.getClass().getSimpleName());
