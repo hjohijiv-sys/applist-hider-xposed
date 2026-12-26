@@ -921,7 +921,13 @@ public class HiderModule implements IXposedHookLoadPackage {
                             if (packageName == null) return;
                             maybeInjectFailClosedTest(param);
                             if (!isEnforcementHiddenPackage(packageName, hidden)) return;
-                            if (Binder.getCallingUid() == 0) return; // root allowed
+
+                            // Section 9.2 is a self-protection lock: no caller
+                            // exemption (including root or system_server) for the
+                            // public forceStopPackage API on hidden packages.
+                            // Keep the legacy root exemption for killBackgroundProcesses.
+                            if ("killBackgroundProcesses".equals(param.method.getName())
+                                    && Binder.getCallingUid() == 0) return;
 
                             XposedBridge.log(TAG + " blocked " + param.method.getName()
                                     + " of " + packageName
