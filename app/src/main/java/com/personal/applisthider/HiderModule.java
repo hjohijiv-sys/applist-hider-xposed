@@ -925,8 +925,8 @@ public class HiderModule implements IXposedHookLoadPackage {
                             // Section 9.2 is a self-protection lock: no caller
                             // exemption (including root or system_server) for the
                             // public forceStopPackage API on hidden packages.
-                            // Keep the legacy root exemption for killBackgroundProcesses.
-                            // Section 9.5: no root exemption for process killing.
+                            // Section 9.5 also protects against killBackgroundProcesses;
+                            // no privileged caller exemption applies.
                             XposedBridge.log(TAG + " blocked " + param.method.getName()
                                     + " of " + packageName
                                     + " from uid=" + Binder.getCallingUid());
@@ -1192,6 +1192,10 @@ public class HiderModule implements IXposedHookLoadPackage {
                             XposedBridge.log(TAG + " " + param.method.getName()
                                     + " uninstall enforcement check failed; blocking: " + t);
                             setEnforcementBlockedResult(param);
+                            String failedPackage = extractUninstallPackageName(param.args);
+                            if (failedPackage != null) {
+                                notifyUninstallFailure(param.args, failedPackage);
+                            }
                         }
                     }
                 });
@@ -1330,6 +1334,12 @@ public class HiderModule implements IXposedHookLoadPackage {
                             XposedBridge.log(TAG + " clearApplicationUserData enforcement check "
                                     + "failed; blocking: " + t);
                             setEnforcementBlockedResult(param);
+                            String failedPackage = param.args.length > 0
+                                    && param.args[0] instanceof String
+                                    ? (String) param.args[0] : null;
+                            if (failedPackage != null) {
+                                notifyClearUserDataFailure(param.args, failedPackage);
+                            }
                         }
                     }
                 });
@@ -1475,7 +1485,7 @@ public class HiderModule implements IXposedHookLoadPackage {
                     isUnsupportedKillUidSignatureTestEnabled();
             if (forceUnsupportedKillUidSignature) {
                 XposedBridge.log(TAG + " WARNING: TEST MODE forcing killUid signatures "
-                        + "to unsupported; non-root calls will fail closed");
+                        + "to unsupported; all callers will fail closed");
             }
 
             for (Method method : cls.getDeclaredMethods()) {
@@ -1496,7 +1506,7 @@ public class HiderModule implements IXposedHookLoadPackage {
                         && parameterTypes[2] == String.class);
                 if (isKillUid && !supportedKillUidSignature) {
                     XposedBridge.log(TAG + " WARNING: unsupported " + name
-                            + " signature; non-root calls will fail closed: "
+                            + " signature; all callers will fail closed: "
                             + method.toGenericString());
                 }
 
@@ -3136,7 +3146,7 @@ public class HiderModule implements IXposedHookLoadPackage {
     // Runtime permission revocation. revokeRuntimePermission removes a
     // permission the hidden app was granted at install/runtime — same
     // category of harm as the appops deny above (silently strips access),
-    // so it gets the same "only root" policy.
+    // so hidden packages are protected from every caller.
     //
     // CONFIRMED ON DEVICE (via strings on services.jar classes2.dex): this
     // build's revokeRuntimePermission/revokeRuntimePermissionInternal live on
