@@ -1448,6 +1448,152 @@ public class HiderModule implements IXposedHookLoadPackage {
         }
     }
 
+
+    /**
+     * Injection-only one-shot probe for the real AMS permission-change kill path.
+     * It targets the known hidden shared-UID package B in user 0 and uses the
+     * same appId/user selector as the production hook, without changing permissions.
+     */
+    static void runPermissionChangeKillTest(Set<String> hidden) {
+        final String targetPackage = "com.personal.abuid.b";
+        final int userId = 0;
+        if (android.os.Process.myUid() != SYSTEM_APP_ID) {
+            XposedBridge.log(TAG + " permission-change test refused: not running as system uid");
+            return;
+        }
+        if (!hidden.contains(targetPackage)) {
+            XposedBridge.log(TAG + " permission-change test refused: "
+                    + targetPackage + " is not hidden");
+            return;
+        }
+
+        PackageUidLookup targetUid = resolvePackageUid(targetPackage, userId);
+        if (targetUid.status != LookupStatus.FOUND || targetUid.uid == null
+                || targetUid.uid / PER_USER_RANGE != userId) {
+            XposedBridge.log(TAG + " permission-change test refused: UID lookup="
+                    + targetUid.status + (targetUid.uid == null ? "" : ", uid=" + targetUid.uid));
+            return;
+        }
+        int appId = targetUid.uid % PER_USER_RANGE;
+        HiddenPackageLookup preflight;
+        try {
+            preflight = firstHiddenPackageForKillUid(appId, userId, hidden);
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + " permission-change test preflight failed closed: " + t);
+            return;
+        }
+        if (preflight.status != LookupStatus.FOUND
+                || !targetPackage.equals(preflight.packageName)) {
+            XposedBridge.log(TAG + " permission-change test refused: preflight status="
+                    + preflight.status + ", hiddenPackage=" + preflight.packageName);
+            return;
+        }
+
+        Object ams = getActivityManagerService();
+        if (ams == null) {
+            XposedBridge.log(TAG + " permission-change test failed: ActivityManagerService unavailable");
+            return;
+        }
+
+        long identity = Binder.clearCallingIdentity();
+        try {
+            int callerUid = Binder.getCallingUid();
+            if (callerUid != SYSTEM_APP_ID) {
+                XposedBridge.log(TAG + " permission-change test refused: cleared identity uid="
+                        + callerUid + ", expected " + SYSTEM_APP_ID);
+                return;
+            }
+            XposedBridge.log(TAG + " permission-change test invoking real "
+                    + "AMS.killUidForPermissionChange appId=" + appId + ", userId=" + userId
+                    + ", callerUid=" + callerUid + ", hiddenPackage=" + preflight.packageName);
+            XposedHelpers.callMethod(ams, "killUidForPermissionChange", appId, userId,
+                    "AppListHider Injection permission-change test");
+            XposedBridge.log(TAG + " permission-change test AMS invocation returned"
+                    + " appId=" + appId + ", userId=" + userId);
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + " permission-change test invocation failed: " + t);
+        } finally {
+            Binder.restoreCallingIdentity(identity);
+        }
+    }
+
+    /**
+     * Injection-only one-shot probe for killPackageDependents. The exact
+     * Android 12 (String, int) method is selected reflectively; the hidden
+     * package preflight ensures the production hook must block the call.
+     */
+    static void runKillPackageDependentsTest(Set<String> hidden) {
+        final String targetPackage = "com.personal.abuid.b";
+        final int userId = 0;
+        if (android.os.Process.myUid() != SYSTEM_APP_ID) {
+            XposedBridge.log(TAG + " killPackageDependents test refused: not running as system uid");
+            return;
+        }
+        if (!hidden.contains(targetPackage)) {
+            XposedBridge.log(TAG + " killPackageDependents test refused: "
+                    + targetPackage + " is not hidden");
+            return;
+        }
+
+        PackageUidLookup targetUid = resolvePackageUid(targetPackage, userId);
+        if (targetUid.status != LookupStatus.FOUND || targetUid.uid == null
+                || targetUid.uid / PER_USER_RANGE != userId) {
+            XposedBridge.log(TAG + " killPackageDependents test refused: UID lookup="
+                    + targetUid.status + (targetUid.uid == null ? "" : ", uid=" + targetUid.uid));
+            return;
+        }
+
+        Object ams = getActivityManagerService();
+        if (ams == null) {
+            XposedBridge.log(TAG + " killPackageDependents test failed: ActivityManagerService unavailable");
+            return;
+        }
+
+        Method targetMethod = null;
+        for (Method method : ams.getClass().getDeclaredMethods()) {
+            Class<?>[] types = method.getParameterTypes();
+            if (!"killPackageDependents".equals(method.getName())
+                    || types.length != 2
+                    || types[0] != String.class
+                    || types[1] != int.class
+                    || method.getReturnType() != void.class) {
+                continue;
+            }
+            if (targetMethod != null) {
+                XposedBridge.log(TAG + " killPackageDependents test refused: ambiguous "
+                        + "Android 12 (String, int) overload");
+                return;
+            }
+            targetMethod = method;
+        }
+        if (targetMethod == null) {
+            XposedBridge.log(TAG + " killPackageDependents test refused: exact "
+                    + "killPackageDependents(String, int) method not found");
+            return;
+        }
+
+        long identity = Binder.clearCallingIdentity();
+        try {
+            int callerUid = Binder.getCallingUid();
+            if (callerUid != SYSTEM_APP_ID) {
+                XposedBridge.log(TAG + " killPackageDependents test refused: cleared identity uid="
+                        + callerUid + ", expected " + SYSTEM_APP_ID);
+                return;
+            }
+            targetMethod.setAccessible(true);
+            XposedBridge.log(TAG + " killPackageDependents test invoking exact AMS method"
+                    + " package=" + targetPackage + ", userId=" + userId
+                    + ", callerUid=" + callerUid);
+            targetMethod.invoke(ams, targetPackage, userId);
+            XposedBridge.log(TAG + " killPackageDependents test AMS invocation returned"
+                    + " package=" + targetPackage + ", userId=" + userId);
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + " killPackageDependents test invocation failed: " + t);
+        } finally {
+            Binder.restoreCallingIdentity(identity);
+        }
+    }
+
     // ---------------------------------------------------------------------
     // Remaining "stop" vectors not covered by forceStopPackage/
     // killBackgroundProcesses: killUid and killUidForPermissionChange both
