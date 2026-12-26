@@ -131,6 +131,7 @@ final class HiddenListWatcher {
             XposedBridge.log(TAG + " watcher reload list accepted: packageCount="
                     + (after == null ? -1 : after.size()));
             HiderModule.refreshHiddenAppOpsUidSnapshot("HiddenListWatcher");
+            HiderModule.reconcileHiddenNetworkPolicies("HiddenListWatcher");
             XposedBridge.log(TAG + " watcher AppOps UID snapshot refresh finished");
 
             Set<String> newlyHidden = new HashSet<>(after);
