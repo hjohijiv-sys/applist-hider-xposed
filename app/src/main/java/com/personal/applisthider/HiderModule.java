@@ -78,7 +78,7 @@ public class HiderModule implements IXposedHookLoadPackage {
 
     // Injection-only, manually triggered AppOps read-path diagnostic.
     private static final String APP_OPS_READ_PROBE_REQUEST =
-            "/data/system/applist-hider/read-probe.request";
+            "/data/system/applist-hider/probe/read-probe.request";
     private static final AtomicBoolean appOpsReadProbeRunning = new AtomicBoolean(false);
     private static final AtomicInteger appOpsReadTraceCount = new AtomicInteger(0);
     private static volatile FileObserver appOpsReadProbeObserver;
@@ -2649,8 +2649,13 @@ public class HiderModule implements IXposedHookLoadPackage {
     private static void startAppOpsReadProbeObserver() {
         if (appOpsReadProbeObserver != null) return;
         try {
+            File dir = new File(APP_OPS_READ_PROBE_REQUEST).getParentFile();
+            if (dir == null || (!dir.isDirectory() && !dir.mkdirs())) {
+                XposedBridge.log(TAG + " probe dir unavailable: " + dir);
+                return;
+            }
             FileObserver observer = new FileObserver(
-                    "/data/system/applist-hider",
+                    dir.getPath(),
                     FileObserver.CLOSE_WRITE | FileObserver.MOVED_TO) {
                 @Override
                 public void onEvent(int event, String path) {
