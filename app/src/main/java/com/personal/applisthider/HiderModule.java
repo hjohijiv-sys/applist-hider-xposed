@@ -3278,13 +3278,21 @@ public class HiderModule implements IXposedHookLoadPackage {
 
             for (Method method : cls.getDeclaredMethods()) {
                 String name = method.getName();
-                boolean isAppEnabled = "setApplicationEnabledSetting".equals(name);
+                Class<?>[] types = method.getParameterTypes();
+                boolean isAppEnabled = "setApplicationEnabledSetting".equals(name)
+                        && method.getReturnType() == void.class
+                        && types.length == 5
+                        && types[0] == String.class
+                        && types[1] == int.class
+                        && types[2] == int.class
+                        && types[3] == int.class
+                        && types[4] == String.class;
                 boolean isComponentEnabled = "setComponentEnabledSetting".equals(name);
                 boolean isSuspended = ("setPackagesSuspendedAsUser".equals(name)
                         || "setPackagesSuspended".equals(name))
                         && method.getReturnType() == String[].class
-                        && method.getParameterTypes().length > 0
-                        && method.getParameterTypes()[0] == String[].class;
+                        && types.length > 0
+                        && types[0] == String[].class;
                 boolean isHiddenSetting = "setApplicationHiddenSettingAsUser".equals(name);
                 if (!isAppEnabled && !isComponentEnabled && !isSuspended && !isHiddenSetting) {
                     continue;
