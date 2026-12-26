@@ -678,16 +678,20 @@ public class HiderModule implements IXposedHookLoadPackage {
             Class<?> cls = XposedHelpers.findClass(
                     "com.android.server.am.ActivityManagerService", lpparam.classLoader);
             int count = 0;
-            String[] names = {"forceStopPackage", "killBackgroundProcesses"};
-
+            int forceStopCount = 0;
+            int killBackgroundCount = 0;
             for (Method method : cls.getDeclaredMethods()) {
-                boolean match = false;
-                for (String name : names) {
-                    if (name.equals(method.getName())) { match = true; break; }
-                }
-                if (!match) continue;
+                String methodName = method.getName();
                 Class<?>[] types = method.getParameterTypes();
-                if (types.length == 0 || types[0] != String.class) continue;
+                boolean isForceStop = "forceStopPackage".equals(methodName)
+                        && java.lang.reflect.Modifier.isPublic(method.getModifiers())
+                        && method.getReturnType() == void.class
+                        && types.length == 2
+                        && types[0] == String.class
+                        && types[1] == int.class;
+                boolean isKillBackground = "killBackgroundProcesses".equals(methodName)
+                        && types.length > 0 && types[0] == String.class;
+                if (!isForceStop && !isKillBackground) continue;
 
                 XposedBridge.hookMethod(method, new XC_MethodHook() {
                     @Override
@@ -695,8 +699,8 @@ public class HiderModule implements IXposedHookLoadPackage {
                         try {
                             String packageName = (String) param.args[0];
                             if (packageName == null || !hidden.contains(packageName)) return;
-                            if (Binder.getCallingUid() == 0) return; // root allowed
 
+                            // Sections 9.2 and 9.5: no privileged caller exemption.
                             XposedBridge.log(TAG + " blocked " + param.method.getName()
                                     + " of " + packageName
                                     + " from uid=" + Binder.getCallingUid());
@@ -709,9 +713,12 @@ public class HiderModule implements IXposedHookLoadPackage {
                     }
                 });
                 count++;
+                if (isForceStop) forceStopCount++;
+                if (isKillBackground) killBackgroundCount++;
             }
-            HookStatusStore.record("ActivityManagerService", count > 0, "stop/kill hooks=" + count);
-            XposedBridge.log(TAG + " ActivityManagerService hooks: stop/kill=" + count);
+            XposedBridge.log(TAG + " ActivityManagerService hooks: stop/kill=" + count
+                    + " (forceStopPackage=" + forceStopCount
+                    + ", killBackgroundProcesses=" + killBackgroundCount + ")");
             if (count == 0) {
                 XposedBridge.log(TAG
                         + " WARNING: forceStopPackage/killBackgroundProcesses not found");
@@ -939,8 +946,7 @@ public class HiderModule implements IXposedHookLoadPackage {
                         try {
                             String packageName = extractUninstallPackageName(param.args);
                             if (packageName == null || !hidden.contains(packageName)) return;
-                            if (Binder.getCallingUid() == 0) return; // root allowed
-
+                            // Section 9.1: no caller exemption, including root.
                             XposedBridge.log(TAG + " blocked uninstall of " + packageName
                                     + " via " + param.method.getName()
                                     + " from uid=" + Binder.getCallingUid());
@@ -1093,18 +1099,8 @@ public class HiderModule implements IXposedHookLoadPackage {
                                 ? (String) param.args[0] : null;
                         try {
                             if (packageName == null || !hidden.contains(packageName)) return;
-                            if (Binder.getCallingUid() == 0) return; // root allowed
-
-                            Integer targetUserId = lastIntArg(param.args);
-                            if (targetUserId != null
-                                    && isSelfCallerForPackage(packageName, targetUserId)) {
-                                XposedBridge.log(TAG + " allowed self clearApplicationUserData for "
-                                        + packageName + " (uid=" + Binder.getCallingUid()
-                                        + ", user=" + targetUserId + ")");
-                                return;
-                            }
-
-                            XposedBridge.log(TAG + " blocked clearApplicationUserData of "
+                            // Section 9.3: no caller or self exemption.
+                            XposedBridge.log(TAG + " blocked clearApplicationUserData of 
                                     + packageName + " from uid=" + Binder.getCallingUid());
                             // Return failure before invoking the observer callback.
                             param.setResult(false);
@@ -1189,8 +1185,8 @@ public class HiderModule implements IXposedHookLoadPackage {
                     @Override
                     protected void beforeHookedMethod(MethodHookParam param) {
                         try {
-                            if (Binder.getCallingUid() == 0) return; // root allowed
-
+                            // Section 9.5: root is not exempt. Keep shared-UID
+                            // per-process filtering below for killUid variants.
                             if (isKillUid) {
                                 if (!supportedKillUidSignature) {
                                     XposedBridge.log(TAG + " blocked " + name
@@ -2399,8 +2395,7 @@ public class HiderModule implements IXposedHookLoadPackage {
                         try {
                             String packageName = (String) param.args[0];
                             if (packageName == null) return;
-                            if (Binder.getCallingUid() == 0) return; // root allowed
-
+                            // Section 9.5: permission revocation has no root exemption.
                             boolean protectsHiddenPackage = hidden.contains(packageName);
                             Integer userId = intArg(param.args, -1);
                             boolean lookupFailed = false;
@@ -2477,7 +2472,15 @@ public class HiderModule implements IXposedHookLoadPackage {
 
             for (Method method : cls.getDeclaredMethods()) {
                 String name = method.getName();
-                boolean isAppEnabled = "setApplicationEnabledSetting".equals(name);
+                Class<?>[] types = method.getParameterTypes();
+                boolean isAppEnabled = "setApplicationEnabledSetting".equals(name)
+                        && method.getReturnType() == void.class
+                        && types.length == 5
+                        && types[0] == String.class
+                        && types[1] == int.class
+                        && types[2] == int.class
+                        && types[3] == int.class
+                        && types[4] == String.class;
                 boolean isComponentEnabled = "setComponentEnabledSetting".equals(name);
                 boolean isSuspended = ("setPackagesSuspendedAsUser".equals(name)
                         || "setPackagesSuspended".equals(name))
@@ -2494,9 +2497,31 @@ public class HiderModule implements IXposedHookLoadPackage {
                     protected void beforeHookedMethod(MethodHookParam param) {
                         String[] originalPackages = null;
                         try {
-                            if (Binder.getCallingUid() == 0) return; // root allowed
+                            // Section 9.4: app-level disabling is blocked for hidden
+                            // packages regardless of caller; enabling remains allowed.
+                            if (isAppEnabled) {
+                                String targetPackage = firstStringArg(param.args);
+                                if (param.args.length < 2 || !(param.args[1] instanceof Integer)) {
+                                    throw new IllegalStateException(
+                                            "setApplicationEnabledSetting state argument missing");
+                                }
+                                int newState = (Integer) param.args[1];
+                                if (targetPackage != null
+                                        && newState != PackageManager.COMPONENT_ENABLED_STATE_ENABLED
+                                        && hidden.contains(targetPackage)) {
+                                    XposedBridge.log(TAG + " blocked " + name + " on "
+                                            + targetPackage + " (newState=" + newState
+                                            + ") from uid=" + Binder.getCallingUid());
+                                    param.setResult(null);
+                                }
+                                return;
+                            }
 
-                            if (isAppEnabled || isComponentEnabled) {
+                            // Other enable/component/suspension controls retain their
+                            // existing caller policy.
+                            if (Binder.getCallingUid() == 0) return;
+
+                            if (isComponentEnabled) {
                                 String targetPackage = null;
                                 if (isComponentEnabled) {
                                     for (Object arg : param.args) {
