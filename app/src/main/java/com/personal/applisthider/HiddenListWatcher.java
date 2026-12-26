@@ -82,8 +82,13 @@ final class HiddenListWatcher {
             observer = new FileObserver(dir, mask) {
                 @Override
                 public void onEvent(int event, String path) {
-                    if (path != null && !fileName.equals(path)) return;
-                    scheduleReload();
+                    XposedBridge.log(TAG + " watcher event received: mask=0x"
+                            + Integer.toHexString(event) + " path=" + path);
+                    if (path != null && !fileName.equals(path)) {
+                        XposedBridge.log(TAG + " watcher event ignored: unexpected path=" + path);
+                        return;
+                    }
+                    scheduleReload(event, path);
                 }
             };
             observer.startWatching();
@@ -93,23 +98,40 @@ final class HiddenListWatcher {
         }
     }
 
-    private static void scheduleReload() {
-        if (pendingReload != null) handler.removeCallbacks(pendingReload);
+    private static void scheduleReload(int event, String path) {
+        if (handler == null) {
+            XposedBridge.log(TAG + " watcher schedule failed: handler is null");
+            return;
+        }
+        boolean replaced = pendingReload != null;
+        if (replaced) handler.removeCallbacks(pendingReload);
         pendingReload = HiddenListWatcher::reloadAndNotify;
-        handler.postDelayed(pendingReload, DEBOUNCE_MS);
+        boolean posted = handler.postDelayed(pendingReload, DEBOUNCE_MS);
+        XposedBridge.log(TAG + " watcher reload scheduled: event=0x"
+                + Integer.toHexString(event) + " path=" + path
+                + " debounceMs=" + DEBOUNCE_MS
+                + " replacedPending=" + replaced + " handlerPost=" + posted);
     }
 
     private static void reloadAndNotify() {
+        XposedBridge.log(TAG + " watcher reload started on "
+                + Thread.currentThread().getName());
         try {
             Set<String> before = HiddenListStore.live;
+            XposedBridge.log(TAG + " watcher reload reading list; previousCount="
+                    + (before == null ? -1 : before.size()));
             boolean loaded = HiddenListStore.reload("watcher");
+            XposedBridge.log(TAG + " watcher reload read finished: loaded=" + loaded);
             if (!loaded) {
                 XposedBridge.log(TAG + " watcher reload failed; retaining the last "
                         + "known-good hidden list and skipping package notifications");
                 return;
             }
             Set<String> after = HiddenListStore.live;
+            XposedBridge.log(TAG + " watcher reload list accepted: packageCount="
+                    + (after == null ? -1 : after.size()));
             HiderModule.refreshHiddenAppOpsUidSnapshot("HiddenListWatcher");
+            XposedBridge.log(TAG + " watcher AppOps UID snapshot refresh finished");
 
             Set<String> newlyHidden = new HashSet<>(after);
             newlyHidden.removeAll(before);
