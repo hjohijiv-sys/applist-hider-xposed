@@ -1321,7 +1321,7 @@ public class HiderModule implements IXposedHookLoadPackage {
                             if (packageName == null || !isEnforcementHiddenPackage(packageName, hidden)) return;
                             // Section 9.3: no caller exemption, including root or
                             // the target app itself.
-                            XposedBridge.log(TAG + " blocked clearApplicationUserData of 
+                            XposedBridge.log(TAG + " blocked clearApplicationUserData of "
                                     + packageName + " from uid=" + Binder.getCallingUid());
                             // Return failure before invoking the observer callback.
                             param.setResult(false);
