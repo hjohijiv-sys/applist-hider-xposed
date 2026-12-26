@@ -23,6 +23,10 @@ final class KillUidTestTrigger {
     private static final String TAG = "[AppListHider]";
     private static final String DIRECTORY = "/data/system/applist-hider/test";
     private static final String REQUEST_NAME = "killuid-user-all.request";
+    private static final String PERMISSION_CHANGE_REQUEST_NAME =
+            "killuid-permission-change.request";
+    private static final String KILL_PACKAGE_DEPENDENTS_REQUEST_NAME =
+            "kill-package-dependents.request";
     private static final int WATCH_MASK = FileObserver.CLOSE_WRITE | FileObserver.MOVED_TO;
 
     private static final AtomicBoolean processing = new AtomicBoolean(false);
@@ -46,9 +50,17 @@ final class KillUidTestTrigger {
             observer = new FileObserver(directory, WATCH_MASK) {
                 @Override
                 public void onEvent(int event, String path) {
-                    if (!REQUEST_NAME.equals(path)) return;
                     Handler target = handler;
-                    if (target != null) target.post(() -> consumeRequest(hidden));
+                    if (target == null || path == null) return;
+                    if (REQUEST_NAME.equals(path)) {
+                        target.post(() -> consumeRequest(hidden));
+                    } else if (PERMISSION_CHANGE_REQUEST_NAME.equals(path)) {
+                        target.post(() -> consumeActionRequest(
+                                PERMISSION_CHANGE_REQUEST_NAME, hidden, true));
+                    } else if (KILL_PACKAGE_DEPENDENTS_REQUEST_NAME.equals(path)) {
+                        target.post(() -> consumeActionRequest(
+                                KILL_PACKAGE_DEPENDENTS_REQUEST_NAME, hidden, false));
+                    }
                 }
             };
             observer.startWatching();
@@ -56,6 +68,52 @@ final class KillUidTestTrigger {
                     + DIRECTORY + "/" + REQUEST_NAME);
         } catch (Throwable t) {
             XposedBridge.log(TAG + " USER_ALL test watcher failed to start: " + t);
+        }
+    }
+
+    /**
+     * Consumes an explicit one-shot request for one of the other Section 9.5
+     * kill paths. The file must contain only the word "run".
+     */
+    private static void consumeActionRequest(
+            String requestName, Set<String> hidden, boolean permissionChange) {
+        if (!processing.compareAndSet(false, true)) return;
+        try {
+            File request = new File(DIRECTORY, requestName);
+            if (!request.isFile()) return;
+
+            String value;
+            try (BufferedReader reader = new BufferedReader(new FileReader(request))) {
+                value = reader.readLine();
+                String extra = reader.readLine();
+                if (extra != null && !extra.trim().isEmpty()) {
+                    XposedBridge.log(TAG + " " + requestName
+                            + " rejected: expected exactly one 'run' line");
+                    request.delete();
+                    return;
+                }
+            }
+            if (!request.delete()) {
+                XposedBridge.log(TAG + " " + requestName
+                        + " rejected: could not consume request file");
+                return;
+            }
+            if (value == null || !"run".equals(value.trim())) {
+                XposedBridge.log(TAG + " " + requestName
+                        + " rejected: expected the word 'run'");
+                return;
+            }
+
+            XposedBridge.log(TAG + " " + requestName + " accepted");
+            if (permissionChange) {
+                HiderModule.runPermissionChangeKillTest(hidden);
+            } else {
+                HiderModule.runKillPackageDependentsTest(hidden);
+            }
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + " " + requestName + " failed: " + t);
+        } finally {
+            processing.set(false);
         }
     }
 
