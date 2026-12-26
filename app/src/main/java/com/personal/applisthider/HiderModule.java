@@ -716,6 +716,10 @@ public class HiderModule implements IXposedHookLoadPackage {
                 if (isForceStop) forceStopCount++;
                 if (isKillBackground) killBackgroundCount++;
             }
+            HookStatusStore.record("ActivityManagerService",
+                    forceStopCount > 0 && killBackgroundCount > 0,
+                    "forceStopPackage=" + forceStopCount
+                            + ", killBackgroundProcesses=" + killBackgroundCount);
             XposedBridge.log(TAG + " ActivityManagerService hooks: stop/kill=" + count
                     + " (forceStopPackage=" + forceStopCount
                     + ", killBackgroundProcesses=" + killBackgroundCount + ")");
@@ -1100,7 +1104,7 @@ public class HiderModule implements IXposedHookLoadPackage {
                         try {
                             if (packageName == null || !hidden.contains(packageName)) return;
                             // Section 9.3: no caller or self exemption.
-                            XposedBridge.log(TAG + " blocked clearApplicationUserData of 
+                            XposedBridge.log(TAG + " blocked clearApplicationUserData of "
                                     + packageName + " from uid=" + Binder.getCallingUid());
                             // Return failure before invoking the observer callback.
                             param.setResult(false);
