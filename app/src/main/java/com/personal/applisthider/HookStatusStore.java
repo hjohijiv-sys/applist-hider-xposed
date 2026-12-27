@@ -18,7 +18,7 @@ public final class HookStatusStore {
         "HiddenList", "AppsFilter", "ComputerEngine", "PackageManagerService",
         "ActivityManagerService", "ActivityTaskManagerService", "Uninstall",
         "ClearUserData", "KillExtras", "SharedUidKillProcessFiltering",
-        "AppOpsService", "RevokePermission", "EnableSuspendHidden"
+        "AppOpsService", "RevokePermission", "EnableSuspendHidden", "NetworkPolicy"
     };
     private static String bootId = "unknown";
     private static final class Entry {
