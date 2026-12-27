@@ -75,6 +75,7 @@ public class HiderModule implements IXposedHookLoadPackage {
     // NetworkPolicyService instance captured after its global Data Saver rule update.
     private static volatile Object networkPolicyServiceForReconciliation;
     private static final AtomicBoolean networkPolicyReconciliationRunning = new AtomicBoolean(false);
+    private static final AtomicBoolean networkPolicyFailClosedSelfTestRunning = new AtomicBoolean(false);
     private static volatile Handler appOpsReconcileHandler;
     private static final Object appOpsReconcileInitLock = new Object();
     private static final AtomicBoolean appOpsBootReconciliationScheduled = new AtomicBoolean(false);
@@ -2534,6 +2535,84 @@ public class HiderModule implements IXposedHookLoadPackage {
                 + ", unchanged=" + unchanged + ", failures=" + failures);
     }
 
+    /**
+     * Injection-only one-shot test. Root writes a target app UID to
+     * /data/system/applist-hider/network-policy-fail-closed-test.once.
+     * The test temporarily marks the UID snapshot unavailable, attempts a
+     * restrictive public policy write, and verifies that the original policy
+     * remains unchanged. Any unexpected write is immediately rolled back.
+     */
+    private static void runNetworkPolicyFailClosedSelfTestIfRequested(Object service) {
+        File marker = new File("/data/system/applist-hider/network-policy-fail-closed-test.once");
+        if (!marker.isFile() || !networkPolicyFailClosedSelfTestRunning.compareAndSet(false, true)) {
+            return;
+        }
+
+        int uid = -1;
+        int originalPolicy = 0;
+        boolean originalSnapshotReady = hiddenAppOpsUidSnapshotReady;
+        boolean originalPolicyRead = false;
+        try {
+            if (!originalSnapshotReady) {
+                XposedBridge.log(TAG + " NetworkPolicy [FailClosedSelfTest] skipped: real snapshot unavailable; marker retained");
+                return;
+            }
+            try (BufferedReader reader = new BufferedReader(new FileReader(marker))) {
+                String value = reader.readLine();
+                if (value == null) throw new IllegalArgumentException("marker must contain an app UID");
+                uid = Integer.parseInt(value.trim());
+            }
+            if (uid < 10000) throw new IllegalArgumentException("target UID must be an app UID");
+            if (sHiddenAppOpsUids.contains(uid)) {
+                throw new IllegalArgumentException("target UID must not be hidden");
+            }
+            Object current = XposedHelpers.callMethod(service, "getUidPolicy", uid);
+            if (!(current instanceof Integer)) {
+                throw new IllegalStateException("getUidPolicy returned invalid value");
+            }
+            originalPolicy = (Integer) current;
+            originalPolicyRead = true;
+            if (!marker.delete()) throw new IllegalStateException("could not consume one-shot marker");
+
+            int requestedPolicy = originalPolicy | 1;
+            hiddenAppOpsUidSnapshotReady = false;
+            XposedBridge.log(TAG + " NetworkPolicy [FailClosedSelfTest] START uid=" + uid
+                    + " originalPolicy=" + originalPolicy + " requestedPolicy=" + requestedPolicy);
+            XposedHelpers.callMethod(service, "setUidPolicy", uid, requestedPolicy);
+
+            Object after = XposedHelpers.callMethod(service, "getUidPolicy", uid);
+            if (!(after instanceof Integer)) {
+                throw new IllegalStateException("post-test getUidPolicy returned invalid value");
+            }
+            int actualPolicy = (Integer) after;
+            if (actualPolicy == originalPolicy) {
+                XposedBridge.log(TAG + " NetworkPolicy [FailClosedSelfTest] RESULT=PASS"
+                        + " uid=" + uid + " policyUnchanged=" + actualPolicy);
+            } else {
+                XposedBridge.log(TAG + " NetworkPolicy [FailClosedSelfTest] RESULT=FAIL"
+                        + " uid=" + uid + " policyChanged=" + originalPolicy + "->" + actualPolicy);
+            }
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + " NetworkPolicy [FailClosedSelfTest] ERROR: " + t);
+        } finally {
+            hiddenAppOpsUidSnapshotReady = originalSnapshotReady;
+            if (uid >= 10000 && originalPolicyRead) {
+                try {
+                    Object after = XposedHelpers.callMethod(service, "getUidPolicy", uid);
+                    if (after instanceof Integer && ((Integer) after) != originalPolicy) {
+                        XposedHelpers.callMethod(service, "setUidPolicy", uid, originalPolicy);
+                        XposedBridge.log(TAG + " NetworkPolicy [FailClosedSelfTest] rollback applied uid="
+                                + uid + " policy=" + originalPolicy);
+                    }
+                } catch (Throwable rollbackError) {
+                    XposedBridge.log(TAG + " NetworkPolicy [FailClosedSelfTest] rollback failed uid="
+                            + uid + ": " + rollbackError);
+                }
+            }
+            networkPolicyFailClosedSelfTestRunning.set(false);
+        }
+    }
+
     /** Hook the documented public policy setter plus verified Android 12 internals. */
     /**
      * Fail-closed guard for per-UID NetworkPolicy writes.
@@ -2646,6 +2725,7 @@ public class HiderModule implements IXposedHookLoadPackage {
                         @Override
                         protected void afterHookedMethod(MethodHookParam param) {
                             networkPolicyServiceForReconciliation = param.thisObject;
+                            runNetworkPolicyFailClosedSelfTestIfRequested(param.thisObject);
                             reconcileHiddenNetworkPolicies(param.thisObject,
                                     "restrict-background-rules");
                         }
