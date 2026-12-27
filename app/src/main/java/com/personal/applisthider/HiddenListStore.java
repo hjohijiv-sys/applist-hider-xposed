@@ -38,6 +38,9 @@ public final class HiddenListStore {
 
     public static boolean isAvailable() { return available; }
 
+    /** Injection-only test seam; never called by production enforcement paths. */
+    static void setAvailableForTest(boolean value) { available = value; }
+
     private HiddenListStore() {}
 
     private static final class LoadResult {
