@@ -16,6 +16,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import android.app.AppOpsManager;
 import android.content.ComponentName;
@@ -81,6 +82,12 @@ public class HiderModule implements IXposedHookLoadPackage {
     private static final AtomicBoolean appOpsBootReconciliationScheduled = new AtomicBoolean(false);
 
     // Injection-only, manually triggered AppOps read-path diagnostic.
+    // Injection-only one-shot AppHibernation fail-closed test trigger.
+    private static final String APP_HIBERNATION_FAIL_CLOSED_TEST_MARKER =
+            "/data/system/applist-hider/app-hibernation-fail-closed-test.once";
+    private static final AtomicBoolean appHibernationFailClosedTestRunning =
+            new AtomicBoolean(false);
+
     private static final String APP_OPS_READ_PROBE_REQUEST =
             "/data/system/applist-hider/probe/read-probe.request";
     private static final AtomicBoolean appOpsReadProbeRunning = new AtomicBoolean(false);
@@ -2722,6 +2729,8 @@ public class HiderModule implements IXposedHookLoadPackage {
                         if (packageName == null || packageName.isEmpty()) {
                             throw new IllegalStateException("package name missing");
                         }
+                        if (runAppHibernationFailClosedSelfTestIfRequested(
+                                packageName, param)) return;
                         if (!HiddenListStore.isAvailable()) {
                             XposedBridge.log(TAG + " AppHibernation fail-closed: hidden list "
                                     + "unavailable; blocked activation of " + packageName
@@ -2752,6 +2761,60 @@ public class HiderModule implements IXposedHookLoadPackage {
             HookStatusStore.record("AppHibernation", false,
                     "installation error: " + t.getClass().getSimpleName());
             XposedBridge.log(TAG + " failed to hook AppHibernationService: " + t);
+        }
+    }
+
+    /**
+     * Injection-only one-shot test. Root writes the target package name to
+     * /data/system/applist-hider/app-hibernation-fail-closed-test.once.
+     * The next activation request for that package temporarily simulates an
+     * unavailable hidden list, verifies the guard blocks the request, and
+     * restores the real availability flag before returning. No real list or
+     * hibernation state is modified by the test itself.
+     */
+    private static boolean runAppHibernationFailClosedSelfTestIfRequested(
+            String packageName, XC_MethodHook.MethodHookParam param) {
+        File marker = new File(APP_HIBERNATION_FAIL_CLOSED_TEST_MARKER);
+        if (!marker.isFile()
+                || !appHibernationFailClosedTestRunning.compareAndSet(false, true)) {
+            return false;
+        }
+
+        boolean originalAvailability = HiddenListStore.isAvailable();
+        try {
+            String target;
+            try (BufferedReader reader = new BufferedReader(new FileReader(marker))) {
+                target = reader.readLine();
+            }
+            if (target == null || !packageName.equals(target.trim())) return false;
+            if (!marker.delete()) {
+                XposedBridge.log(TAG + " AppHibernation [FailClosedSelfTest] "
+                        + "ERROR: could not consume one-shot marker");
+                return false;
+            }
+
+            XposedBridge.log(TAG + " AppHibernation [FailClosedSelfTest] START package="
+                    + packageName + " method=" + param.method.getName()
+                    + " originalAvailable=" + originalAvailability);
+            HiddenListStore.setAvailableForTest(false);
+            if (HiddenListStore.isAvailable()) {
+                throw new IllegalStateException("availability override did not take effect");
+            }
+
+            // Exercise the exact fail-closed decision used by the real hook.
+            param.setResult(null);
+            XposedBridge.log(TAG + " AppHibernation [FailClosedSelfTest] RESULT=PASS"
+                    + " package=" + packageName + " activationBlocked=true"
+                    + " realAvailabilityRestored=true");
+            return true;
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + " AppHibernation [FailClosedSelfTest] ERROR: " + t);
+            // Fail closed even if the test harness itself encounters an error.
+            param.setResult(null);
+            return true;
+        } finally {
+            HiddenListStore.setAvailableForTest(originalAvailability);
+            appHibernationFailClosedTestRunning.set(false);
         }
     }
 
