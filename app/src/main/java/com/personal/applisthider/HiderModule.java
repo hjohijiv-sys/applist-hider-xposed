@@ -2535,6 +2535,53 @@ public class HiderModule implements IXposedHookLoadPackage {
     }
 
     /** Hook the documented public policy setter plus verified Android 12 internals. */
+    /**
+     * Fail-closed guard for per-UID NetworkPolicy writes.
+     *
+     * The UID snapshot is prepared before these hooks are installed and is
+     * refreshed atomically. If it is temporarily unavailable, app-UID policy
+     * writes are blocked until a complete snapshot is published. System UIDs
+     * remain unaffected. This avoids silently allowing a Data Saver deny rule
+     * to be applied to a hidden UID whose membership cannot yet be determined.
+     */
+    private static void enforceHiddenNetworkPolicyWrite(
+            XC_MethodHook.MethodHookParam param, int policyArgIndex, String source) {
+        try {
+            if (param.args == null || param.args.length <= policyArgIndex
+                    || !(param.args[0] instanceof Integer)
+                    || !(param.args[policyArgIndex] instanceof Integer)) {
+                throw new IllegalStateException("missing UID or policy argument");
+            }
+
+            int uid = (Integer) param.args[0];
+            int requested = (Integer) param.args[policyArgIndex];
+            if (uid < 10000) return; // Framework/system UIDs are outside app protection.
+
+            if (!hiddenAppOpsUidSnapshotReady) {
+                param.setResult(null);
+                XposedBridge.log(TAG + " NetworkPolicy " + source
+                        + " blocked: hidden UID snapshot unavailable; app uid=" + uid
+                        + " policy=" + requested);
+                return;
+            }
+
+            if (!sHiddenAppOpsUids.contains(uid)) return;
+
+            int enforced = (requested & ~1) | 4;
+            param.args[policyArgIndex] = enforced;
+            if (requested != enforced) {
+                XposedBridge.log(TAG + " NetworkPolicy " + source
+                        + " sanitized hidden uid=" + uid + " policy="
+                        + requested + "->" + enforced);
+            }
+        } catch (Throwable t) {
+            // If the target cannot be classified safely, never run the setter.
+            param.setResult(null);
+            XposedBridge.log(TAG + " NetworkPolicy " + source
+                    + " fail-closed: policy guard failed; setter blocked: " + t);
+        }
+    }
+
     private void hookNetworkPolicyManagerService(XC_LoadPackage.LoadPackageParam lpparam) {
         HookStatusStore.begin("NetworkPolicy");
         try {
@@ -2555,17 +2602,7 @@ public class HiderModule implements IXposedHookLoadPackage {
                     XposedBridge.hookMethod(method, new XC_MethodHook() {
                         @Override
                         protected void beforeHookedMethod(MethodHookParam param) {
-                            int uid = (Integer) param.args[0];
-                            if (!hiddenAppOpsUidSnapshotReady
-                                    || !sHiddenAppOpsUids.contains(uid)) return;
-                            int requested = (Integer) param.args[1];
-                            int enforced = (requested & ~1) | 4;
-                            param.args[1] = enforced;
-                            if (requested != enforced) {
-                                XposedBridge.log(TAG + " NetworkPolicy public setter sanitized"
-                                        + " hidden uid=" + uid + " policy="
-                                        + requested + "->" + enforced);
-                            }
+                            enforceHiddenNetworkPolicyWrite(param, 1, "public-setUidPolicy");
                         }
 
                         @Override
@@ -2585,21 +2622,8 @@ public class HiderModule implements IXposedHookLoadPackage {
                     XposedBridge.hookMethod(method, new XC_MethodHook() {
                         @Override
                         protected void beforeHookedMethod(MethodHookParam param) {
-                            try {
-                                int uid = (Integer) param.args[0];
-                                if (!hiddenAppOpsUidSnapshotReady
-                                        || !sHiddenAppOpsUids.contains(uid)) return;
-                                int requested = (Integer) param.args[1];
-                                int enforced = (requested & ~1) | 4;
-                                param.args[1] = enforced;
-                                if (requested != enforced) {
-                                    XposedBridge.log(TAG + " NetworkPolicy internal 3-arg guard"
-                                            + " hidden uid=" + uid + " policy="
-                                            + requested + "->" + enforced);
-                                }
-                            } catch (Throwable t) {
-                                XposedBridge.log(TAG + " NetworkPolicy 3-arg policy guard failed: " + t);
-                            }
+                            enforceHiddenNetworkPolicyWrite(
+                                    param, 1, "internal-3-arg-setUidPolicyUncheckedUL");
                         }
                     });
                     threeArgCount++;
@@ -2611,21 +2635,8 @@ public class HiderModule implements IXposedHookLoadPackage {
                     XposedBridge.hookMethod(method, new XC_MethodHook() {
                         @Override
                         protected void beforeHookedMethod(MethodHookParam param) {
-                            try {
-                                int uid = (Integer) param.args[0];
-                                if (!hiddenAppOpsUidSnapshotReady
-                                        || !sHiddenAppOpsUids.contains(uid)) return;
-                                int requested = (Integer) param.args[2];
-                                int enforced = (requested & ~1) | 4;
-                                param.args[2] = enforced;
-                                if (requested != enforced) {
-                                    XposedBridge.log(TAG + " NetworkPolicy internal 4-arg guard"
-                                            + " hidden uid=" + uid + " policy="
-                                            + requested + "->" + enforced);
-                                }
-                            } catch (Throwable t) {
-                                XposedBridge.log(TAG + " NetworkPolicy 4-arg policy guard failed: " + t);
-                            }
+                            enforceHiddenNetworkPolicyWrite(
+                                    param, 2, "internal-4-arg-setUidPolicyUncheckedUL");
                         }
                     });
                     fourArgCount++;
@@ -2649,7 +2660,8 @@ public class HiderModule implements IXposedHookLoadPackage {
                     "setUidPolicy(public)=" + publicSetterCount
                             + ", setUidPolicyUncheckedUL(3)=" + threeArgCount
                             + ", setUidPolicyUncheckedUL(4)=" + fourArgCount
-                            + ", updateRulesForRestrictBackgroundUL=" + rulesUpdateCount);
+                            + ", updateRulesForRestrictBackgroundUL=" + rulesUpdateCount
+                            + ", failClosed=app-UID writes blocked while snapshot unavailable");
             XposedBridge.log(TAG + " NetworkPolicy hooks: public-setter=" + publicSetterCount
                     + ", internal-3-arg=" + threeArgCount
                     + ", internal-4-arg=" + fourArgCount
