@@ -33,6 +33,11 @@ public final class HiddenListStore {
 
     public static volatile Set<String> live = Collections.emptySet();
 
+    /** True only while the most recent system_server reload completed successfully. */
+    private static volatile boolean available;
+
+    public static boolean isAvailable() { return available; }
+
     private HiddenListStore() {}
 
     private static final class LoadResult {
@@ -62,6 +67,7 @@ public final class HiddenListStore {
             LoadResult result = readList(caller);
             if (result.success) {
                 live = result.packages;
+                available = true;
                 String detail = "loaded " + live.size() + " package(s)"
                         + " (attempt " + attempt + "/" + MAX_RELOAD_ATTEMPTS + ")";
                 log(caller, "active hidden list updated: " + detail);
@@ -84,6 +90,7 @@ public final class HiddenListStore {
             }
         }
 
+        available = false;
         String detail = "read failed after " + MAX_RELOAD_ATTEMPTS
                 + " attempts; retaining last known-good list ("
                 + live.size() + " package(s))";
