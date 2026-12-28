@@ -268,8 +268,6 @@ public class HiderModule implements IXposedHookLoadPackage {
                         if (packageName == null || packageName.isEmpty()) {
                             throw new IllegalStateException("package name missing");
                         }
-                        if (runAppHibernationFailClosedSelfTestIfRequested(
-                                packageName, param)) return;
                         if (!HiddenListStore.isAvailable()) {
                             XposedBridge.log(TAG + " AppHibernation fail-closed: hidden list "
                                     + "unavailable; blocked activation of " + packageName
