@@ -125,6 +125,12 @@ def normalized_instructions(method_body):
                 "EXTRACTED." + helper,
                 operand,
             )
+        for field in ACCESS_RELAXED_FIELDS:
+            operand = re.sub(
+                r"com/personal/applisthider/HiderModule\\." + re.escape(field) + r"(?=:)",
+                field,
+                operand,
+            )
         if opcode.startswith(("if", "goto", "goto_w", "jsr", "jsr_w")):
             target = re.search(r"(-?\d+)$", operand)
             if target:
