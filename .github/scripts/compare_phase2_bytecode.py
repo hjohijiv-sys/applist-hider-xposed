@@ -75,7 +75,7 @@ ACCESS_RELAXED_FIELDS = {
 
 
 def normalize_field(line):
-    name_match = re.search(r"([A-Za-z_$][\w$]*)\s*;$", line)
+    name_match = re.search(r"\b([A-Za-z_$][\w$]*)\s*(?:=.*)?;$", line)
     if name_match and name_match.group(1) in ACCESS_RELAXED_FIELDS:
         return line.replace("private static", "static", 1)
     return line
