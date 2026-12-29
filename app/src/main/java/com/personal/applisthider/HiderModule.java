@@ -894,13 +894,6 @@ public class HiderModule implements IXposedHookLoadPackage {
     }
 
     /**
-     * Blocks forceStopPackage(String, int) and killBackgroundProcesses(String, int)
-     * on ActivityManagerService for hidden packages, unless the caller is uid 0
-     * (root). These methods only receive a package name, not an info object
-     * with a uid, so there's no cheap self-exemption here; "only root" is
-     * also exactly what was asked for this pair.
-     */
-    /**
      * Resolves the exact ProcessRecord selected by Android 12's
      * AppErrors.scheduleAppCrashLocked(). A null result means that Android
      * itself would find no process and therefore perform no crash.
