@@ -2826,9 +2826,9 @@ public class HiderModule implements IXposedHookLoadPackage {
                     }
                 }
             });
-            HookStatusStore.ok("AppIdleState", "setAppInactive=1");
+            HookStatusStore.record("AppIdleState", true, "setAppInactive=1");
         } catch (Throwable t) {
-            HookStatusStore.fail("AppIdleState", t.toString());
+            HookStatusStore.record("AppIdleState", false, t.toString());
             XposedBridge.log(TAG + " AppIdleState hook failed: " + t);
         }
     }
