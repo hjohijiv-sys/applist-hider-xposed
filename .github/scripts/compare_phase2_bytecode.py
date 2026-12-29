@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Semantic bytecode comparison for AppList Hider refactor phase 2."""
+"""Semantic bytecode comparison for AppList Hider refactor phases 2 and 3."""
 import re
 import sys
 from pathlib import Path
@@ -12,11 +12,25 @@ MOVED = {
     "processNameIs": "ProcessNames",
     "processName": "ProcessNames",
     "resolveIsolatedOwnerUid": "ProcessNames",
+    "extractUid": "UidResolution",
+    "getInfoUid": "UidResolution",
+    "extractUidField": "UidResolution",
+    "isPackageNotFoundException": "UidResolution",
+    "resolvePackageUid": "UidResolution",
+    "resolvePackagesForUid": "UidResolution",
+    "isCallerExemptByUid": "CallerExemptions",
+    "isVisibilityDiagnosticBypassEnabled": "CallerExemptions",
+    "isSystemUiCaller": "CallerExemptions",
+    "isSelfCallerForPackage": "CallerExemptions",
+    "isExclusiveSharedUidProcess": "CallerExemptions",
+    "getActivityManagerService": "CallerExemptions",
 }
-ACCESS_RELAXED = {"getPackageManagerService", "logIsolatedResolveErrorOnce"}
+ACCESS_RELAXED = {"getPackageManagerService", "logIsolatedResolveErrorOnce", "getSystemContext"} | set(MOVED)
 EXPECTED_ADDED = {
     "com.personal.applisthider.ArgExtractors",
     "com.personal.applisthider.ProcessNames",
+    "com.personal.applisthider.UidResolution",
+    "com.personal.applisthider.CallerExemptions",
 }
 
 
@@ -46,10 +60,25 @@ def parse_dump(path):
             elif (line.strip()
                   and not line.strip().startswith("Compiled from")
                   and not re.match(r"^(?:public |protected |private |abstract |final )*(?:class|interface|enum) ", line.strip())):
-                fields.append(line.strip())
+                fields.append(normalize_field(line.strip()))
         save_method()
         classes[class_name] = {"fields": fields, "methods": methods}
     return classes
+
+
+ACCESS_RELAXED_FIELDS = {
+    "TAG", "PER_USER_RANGE", "SYSTEM_APP_ID", "ISOLATED_APP_ID_MIN",
+    "ISOLATED_APP_ID_MAX", "SETTINGS_PACKAGE", "SYSTEMUI_PACKAGE",
+    "activityManagerService", "systemContext",
+    "loggedSystemUiIdentityError", "loggedUidPackageResolveError",
+}
+
+
+def normalize_field(line):
+    name_match = re.search(r"([A-Za-z_$][\w$]*)\s*;$", line)
+    if name_match and name_match.group(1) in ACCESS_RELAXED_FIELDS:
+        return line.replace("private static", "static", 1)
+    return line
 
 
 def method_name(signature):
@@ -91,7 +120,7 @@ def normalized_instructions(method_body):
         operand = re.sub(r"#\d+\s*", "", operand)
         for helper in set(MOVED) | ACCESS_RELAXED:
             operand = re.sub(
-                r"(?:com/personal/applisthider/(?:HiderModule|ArgExtractors|ProcessNames)\.)?"
+                r"(?:com/personal/applisthider/(?:HiderModule|ArgExtractors|ProcessNames|UidResolution|CallerExemptions)\.)?"
                 + re.escape(helper) + r"(?=:)",
                 "EXTRACTED." + helper,
                 operand,
@@ -167,7 +196,7 @@ for class_name in EXPECTED_ADDED:
     if actual_names != expected_names:
         fail(f"unexpected helper methods in {class_name}: {sorted(actual_names)}")
 
-print("PASS: phase 2 bytecode semantics preserved.")
-print("- Existing classes and fields unchanged; only ArgExtractors and ProcessNames added.")
-print("- All 7 extracted method bodies and exception tables match the baseline.")
+print("PASS: phase 2+3 bytecode semantics preserved.")
+print("- Existing classes and fields unchanged; only approved stateless support helper classes added.")
+print("- All phase 2 and phase 3 extracted method bodies and exception tables match the baseline.")
 print("- All remaining method instruction sequences and exception tables match after constant-pool/offset normalization and approved helper-owner changes.")

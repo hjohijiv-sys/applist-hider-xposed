@@ -1,5 +1,8 @@
 package com.personal.applisthider;
 
+import static com.personal.applisthider.UidResolution.*;
+import static com.personal.applisthider.CallerExemptions.*;
+
 import java.io.BufferedReader;
 import java.io.FileReader;
 
@@ -51,7 +54,7 @@ import de.robv.android.xposed.callbacks.XC_LoadPackage;
  */
 public class HiderModule implements IXposedHookLoadPackage {
 
-    private static final String TAG = "[AppListHider]";
+    static final String TAG = "[AppListHider]";
     private static final String SUSPEND_HIDDEN_PACKAGES_EXTRA = "applisthider.hiddenSuspendPackages";
     private static final String SHARED_UID_KILL_EXTRA = "applisthider.sharedUidKill";
     private static final String PREVIOUS_KILL_DEPTH_EXTRA = "applisthider.previousKillDepth";
@@ -59,15 +62,15 @@ public class HiderModule implements IXposedHookLoadPackage {
             "applisthider.sharedUidKillRegistrationTest";
 
     /** Android's per-user uid range (UserHandle.PER_USER_RANGE, @hide). */
-    private static final int PER_USER_RANGE = 100000;
-    private static final int SYSTEM_APP_ID = 1000;
+    static final int PER_USER_RANGE = 100000;
+    static final int SYSTEM_APP_ID = 1000;
 
     /** Isolated processes (renderers, sandboxed services) run in this uid range. */
-    private static final int ISOLATED_APP_ID_MIN = 90000;
-    private static final int ISOLATED_APP_ID_MAX = 99999;
+    static final int ISOLATED_APP_ID_MIN = 90000;
+    static final int ISOLATED_APP_ID_MAX = 99999;
 
-    private static final String SETTINGS_PACKAGE = "com.android.settings";
-    private static final String SYSTEMUI_PACKAGE = "com.android.systemui";
+    static final String SETTINGS_PACKAGE = "com.android.settings";
+    static final String SYSTEMUI_PACKAGE = "com.android.systemui";
 
     /** PackageManager.DELETE_FAILED_INTERNAL_ERROR, @hide constant. */
     private static final int DELETE_FAILED_INTERNAL_ERROR = -1;
@@ -107,10 +110,10 @@ public class HiderModule implements IXposedHookLoadPackage {
     private static final AtomicBoolean loggedNullAppsFilterUid = new AtomicBoolean(false);
     private static final AtomicBoolean loggedIsolatedResolveError = new AtomicBoolean(false);
     private static final AtomicBoolean loggedSystemContextError = new AtomicBoolean(false);
-    private static final AtomicBoolean loggedSystemUiIdentityError = new AtomicBoolean(false);
-    private static final AtomicBoolean loggedUidPackageResolveError = new AtomicBoolean(false);
+    static final AtomicBoolean loggedSystemUiIdentityError = new AtomicBoolean(false);
+    static final AtomicBoolean loggedUidPackageResolveError = new AtomicBoolean(false);
 
-    private enum LookupStatus { FOUND, NOT_FOUND, QUERY_ERROR }
+    enum LookupStatus { FOUND, NOT_FOUND, QUERY_ERROR }
 
     private static final class HiddenPackageLookup {
         final LookupStatus status;
@@ -122,7 +125,7 @@ public class HiderModule implements IXposedHookLoadPackage {
         }
     }
 
-    private static final class PackageNamesLookup {
+    static final class PackageNamesLookup {
         final LookupStatus status;
         final String[] packageNames;
 
@@ -132,7 +135,7 @@ public class HiderModule implements IXposedHookLoadPackage {
         }
     }
 
-    private static final class PackageUidLookup {
+    static final class PackageUidLookup {
         final LookupStatus status;
         final Integer uid;
 
@@ -146,10 +149,10 @@ public class HiderModule implements IXposedHookLoadPackage {
     private static volatile Object packageManagerService;
 
     /** Cached local ActivityManagerService, used for shared-UID process validation. */
-    private static volatile Object activityManagerService;
+    static volatile Object activityManagerService;
 
     /** Cached system_server Context, used to send the uninstall-failure IntentSender. */
-    private static volatile Context systemContext;
+    static volatile Context systemContext;
 
     /** Active while a killUid request from any caller is removing processes. */
     private static final ThreadLocal<Integer> inSharedUidKill = new ThreadLocal<>();
@@ -332,7 +335,7 @@ public class HiderModule implements IXposedHookLoadPackage {
      * itself in this AOSP version — passing context=null throws an NPE
      * there (confirmed on device), so a real Context is required.
      */
-    private static Context getSystemContext() {
+    static Context getSystemContext() {
         if (systemContext != null) return systemContext;
         try {
             Class<?> activityThreadCls = Class.forName("android.app.ActivityThread");
@@ -362,135 +365,17 @@ public class HiderModule implements IXposedHookLoadPackage {
         }
     }
 
-    /**
-     * Whether `callingUid` should keep seeing a hidden package whose uid is
-     * `targetUid` (null if unknown, treated as "not exempt").
-     */
-    private static boolean isCallerExemptByUid(Integer targetUid, int callingUid) {
-        if (callingUid == 0) return true; // root sees/can do everything
-        // TEMPORARY diagnostic bypass: allow shell (uid 2000) to resolve hidden
-        // packages so suspension hooks can be tested independently of visibility.
-        if (callingUid == 2000 && isVisibilityDiagnosticBypassEnabled()) return true;
-        int callingAppId = callingUid % PER_USER_RANGE;
-        int callingPid = Binder.getCallingPid();
+    
 
-        if (callingAppId == SYSTEM_APP_ID) {
-            return !processNameIs(callingPid, SETTINGS_PACKAGE);
-        }
+    
 
-        if (callingAppId >= ISOLATED_APP_ID_MIN && callingAppId <= ISOLATED_APP_ID_MAX) {
-            Integer ownerUid = resolveIsolatedOwnerUid(callingUid);
-            if (ownerUid == null || targetUid == null) return false;
-            // Both values are full UIDs. Preserve the user component:
-            // an isolated process is exempt only for its owning app in the
-            // same Android user, not merely an app with the same appId.
-            return ownerUid.equals(targetUid);
-        }
+    
 
-        if (isSystemUiCaller(callingPid, callingUid)) {
-            return true;
-        }
 
-        // Compare full UIDs so identical appIds in different users
-        // cannot grant each other the self-visibility exemption.
-        return targetUid != null && targetUid == callingUid;
-    }
 
-    /** Temporary test-only property gate; defaults to disabled. */
-    private static boolean isVisibilityDiagnosticBypassEnabled() {
-        try {
-            Class<?> systemProperties = Class.forName("android.os.SystemProperties");
-            Object enabled = XposedHelpers.callStaticMethod(systemProperties, "getBoolean",
-                    "persist.sys.applisthider.test_visibility_bypass", false);
-            return Boolean.TRUE.equals(enabled);
-        } catch (Throwable ignored) {
-            return false;
-        }
-    }
+    
 
-    /**
-     * SystemUI is exempt only when both the Binder caller UID and process name
-     * match the real SystemUI package for that Android user. Process names are
-     * self-declared and therefore cannot establish caller identity on their own.
-     *
-     * A failed package lookup denies only the exemption; normal caller handling
-     * continues. This avoids granting visibility on an ambiguous identity.
-     */
-    private static boolean isSystemUiCaller(int callingPid, int callingUid) {
-        int userId = callingUid / PER_USER_RANGE;
-        PackageUidLookup lookup = resolvePackageUid(SYSTEMUI_PACKAGE, userId);
-        if (lookup.status != LookupStatus.FOUND || lookup.uid == null) {
-            if (loggedSystemUiIdentityError.compareAndSet(false, true)) {
-                XposedBridge.log(TAG + " SystemUI exemption unavailable: package UID "
-                        + "lookup failed for user=" + userId + " status=" + lookup.status);
-            }
-            return false;
-        }
 
-        return lookup.uid == callingUid
-                && processNameIs(callingPid, SYSTEMUI_PACKAGE);
-    }
-
-    private static Integer extractUid(Object obj) {
-        if (obj == null) return null;
-
-        String[] methods = {"getAppId", "getUid"};
-        for (String method : methods) {
-            try {
-                Object v = XposedHelpers.callMethod(obj, method);
-                if (v instanceof Integer) return (Integer) v;
-            } catch (Throwable ignored) { }
-        }
-
-        String[] fields = {"appId", "uid"};
-        for (String field : fields) {
-            try {
-                Object v = XposedHelpers.getObjectField(obj, field);
-                if (v instanceof Integer) return (Integer) v;
-            } catch (Throwable ignored) { }
-        }
-        return null;
-    }
-
-    /**
-     * Reads a uid straight off a PackageManager result object: ApplicationInfo
-     * has it directly (public field `uid`), PackageInfo and ResolveInfo carry
-     * it one or two fields down (applicationInfo[.applicationInfo].uid).
-     */
-    private static Integer getInfoUid(Object item) {
-        if (item == null) return null;
-
-        try {
-            Object v = XposedHelpers.getObjectField(item, "uid");
-            if (v instanceof Integer) return (Integer) v;
-        } catch (Throwable ignored) { }
-
-        try {
-            Object appInfo = XposedHelpers.getObjectField(item, "applicationInfo");
-            Integer v = extractUidField(appInfo);
-            if (v != null) return v;
-        } catch (Throwable ignored) { }
-
-        try {
-            Object activityInfo = XposedHelpers.getObjectField(item, "activityInfo");
-            if (activityInfo != null) {
-                Object appInfo = XposedHelpers.getObjectField(activityInfo, "applicationInfo");
-                Integer v = extractUidField(appInfo);
-                if (v != null) return v;
-            }
-        } catch (Throwable ignored) { }
-
-        return null;
-    }
-
-    private static Integer extractUidField(Object appInfo) {
-        if (appInfo == null) return null;
-        try {
-            Object v = XposedHelpers.getObjectField(appInfo, "uid");
-            if (v instanceof Integer) return (Integer) v;
-        } catch (Throwable ignored) { }
-        return null;
-    }
 
     /**
      * Confirmed device signature:
@@ -2106,267 +1991,17 @@ public class HiderModule implements IXposedHookLoadPackage {
         return new HiddenPackageLookup(LookupStatus.NOT_FOUND, null);
     }
 
-    /**
-     * Resolves a package's full UID only when it is installed for the specified
-     * Android user. getPackageUid() is insufficient here: Android can calculate
-     * a per-user UID from the globally known package even when that package is
-     * not installed for that user.
-     *
-     * MATCH_UNINSTALLED_PACKAGES makes getApplicationInfo() return known
-     * uninstalled packages too; FLAG_INSTALLED then provides the authoritative
-     * per-user install state. A null result means the package is not known.
-     * The lookup runs as system_server so AppsFilter cannot hide the package.
-     */
-    private static PackageUidLookup resolvePackageUid(String packageName, int userId) {
-        long token = Binder.clearCallingIdentity();
-        try {
-            Class<?> appGlobalsCls = Class.forName("android.app.AppGlobals");
-            Object pmBinder = XposedHelpers.callStaticMethod(appGlobalsCls, "getPackageManager");
-            if (pmBinder == null) {
-                return new PackageUidLookup(LookupStatus.QUERY_ERROR, null);
-            }
+    
 
-            Object appInfo = XposedHelpers.callMethod(pmBinder, "getApplicationInfo",
-                    packageName, PackageManager.MATCH_UNINSTALLED_PACKAGES, userId);
-            if (appInfo == null) {
-                return new PackageUidLookup(LookupStatus.NOT_FOUND, null);
-            }
+    
 
-            int flags = XposedHelpers.getIntField(appInfo, "flags");
-            if ((flags & ApplicationInfo.FLAG_INSTALLED) == 0) {
-                return new PackageUidLookup(LookupStatus.NOT_FOUND, null);
-            }
+    
 
-            Integer uid = extractUidField(appInfo);
-            if (uid == null || uid < 0) {
-                return new PackageUidLookup(LookupStatus.QUERY_ERROR, null);
-            }
-            return new PackageUidLookup(LookupStatus.FOUND, uid);
-        } catch (Throwable t) {
-            if (isPackageNotFoundException(t)) {
-                return new PackageUidLookup(LookupStatus.NOT_FOUND, null);
-            }
-            XposedBridge.log(TAG + " resolvePackageUid failed for " + packageName
-                    + " user=" + userId + ": " + t);
-            return new PackageUidLookup(LookupStatus.QUERY_ERROR, null);
-        } finally {
-            Binder.restoreCallingIdentity(token);
-        }
-    }
+    
 
-    /**
-     * Allows a hidden package to manage itself. Exclusive UIDs retain the
-     * original UID-based behavior. Shared UIDs require the calling process
-     * itself to be attributable only to the target package.
-     *
-     * Capture Binder identity before any helper clears it. Every ambiguous or
-     * unavailable piece of process metadata fails closed.
-     */
-    private static boolean isSelfCallerForPackage(String packageName, int userId) {
-        final int callingUid = Binder.getCallingUid();
-        final int callingPid = Binder.getCallingPid();
-        if (packageName == null || userId < 0 || callingPid <= 0) return false;
 
-        PackageUidLookup targetLookup = resolvePackageUid(packageName, userId);
-        if (targetLookup.status != LookupStatus.FOUND || targetLookup.uid == null
-                || targetLookup.uid != callingUid) {
-            XposedBridge.log(TAG + " self-management denied for " + packageName
-                    + ": target UID mismatch/unavailable (callerUid=" + callingUid
-                    + ", user=" + userId + ", lookup=" + targetLookup.status + ")");
-            return false;
-        }
 
-        PackageNamesLookup packagesLookup = resolvePackagesForUid(callingUid);
-        if (packagesLookup.status != LookupStatus.FOUND
-                || packagesLookup.packageNames == null) {
-            XposedBridge.log(TAG + " self-management denied for " + packageName
-                    + ": shared-UID package lookup failed (uid=" + callingUid
-                    + ", status=" + packagesLookup.status + ")");
-            return false;
-        }
-
-        boolean targetPresent = false;
-        for (String name : packagesLookup.packageNames) {
-            if (packageName.equals(name)) targetPresent = true;
-        }
-        if (!targetPresent) {
-            XposedBridge.log(TAG + " self-management denied for " + packageName
-                    + ": target absent from UID package list (uid=" + callingUid + ")");
-            return false;
-        }
-
-        if (packagesLookup.packageNames.length == 1) {
-            return true;
-        }
-
-        return isExclusiveSharedUidProcess(packageName, callingUid, callingPid,
-                packagesLookup.packageNames);
-    }
-
-    /**
-     * Android 12 AMS validation for a caller whose UID belongs to multiple
-     * packages. mPidsSelfLocked maps the captured Binder PID to ProcessRecord;
-     * mProcLock protects process metadata including instrumentation/deps.
-     */
-    private static boolean isExclusiveSharedUidProcess(
-            String targetPackage, int callingUid, int callingPid, String[] sharedPackages) {
-        try {
-            Object ams = getActivityManagerService();
-            if (ams == null) return false;
-
-            Object pidMap = XposedHelpers.getObjectField(ams, "mPidsSelfLocked");
-            Object processRecord;
-            synchronized (pidMap) {
-                processRecord = XposedHelpers.callMethod(pidMap, "get", callingPid);
-            }
-            if (processRecord == null) return false;
-
-            int processUid = XposedHelpers.getIntField(processRecord, "uid");
-            boolean isolated = XposedHelpers.getBooleanField(processRecord, "isolated");
-            Object info = XposedHelpers.getObjectField(processRecord, "info");
-            String primaryPackage = (String) XposedHelpers.getObjectField(info, "packageName");
-            if (processUid != callingUid || isolated
-                    || !targetPackage.equals(primaryPackage)) {
-                return false;
-            }
-
-            Object procLock = XposedHelpers.getObjectField(ams, "mProcLock");
-            synchronized (procLock) {
-                if (XposedHelpers.callMethod(
-                        processRecord, "getActiveInstrumentation") != null) {
-                    return false;
-                }
-
-                Object packageList = XposedHelpers.callMethod(processRecord, "getPkgList");
-                Object packageNames = XposedHelpers.callMethod(packageList, "getPackageList");
-                if (!(packageNames instanceof String[])) return false;
-                String[] processPackages = (String[]) packageNames;
-                if (processPackages.length != 1
-                        || !targetPackage.equals(processPackages[0])) {
-                    return false;
-                }
-
-                Object dependencies = XposedHelpers.callMethod(processRecord, "getPkgDeps");
-                if (dependencies != null) {
-                    for (String sharedPackage : sharedPackages) {
-                        if (sharedPackage == null || targetPackage.equals(sharedPackage)) continue;
-                        Object contains = XposedHelpers.callMethod(
-                                dependencies, "contains", sharedPackage);
-                        if (Boolean.TRUE.equals(contains)) return false;
-                    }
-                }
-            }
-            return true;
-        } catch (Throwable t) {
-            XposedBridge.log(TAG + " shared-UID process validation failed closed for "
-                    + targetPackage + " (uid=" + callingUid + ", pid=" + callingPid + "): " + t);
-            return false;
-        }
-    }
-
-    /** ActivityManager.getService() resolves to the local AMS Binder in system_server. */
-    private static Object getActivityManagerService() {
-        if (activityManagerService != null) return activityManagerService;
-        try {
-            Class<?> activityManagerClass = Class.forName("android.app.ActivityManager");
-            Object service = XposedHelpers.callStaticMethod(activityManagerClass, "getService");
-            if (service == null) return null;
-            activityManagerService = service;
-            return service;
-        } catch (Throwable t) {
-            XposedBridge.log(TAG + " unable to resolve local ActivityManagerService: " + t);
-            return null;
-        }
-    }
-
-    private static boolean isPackageNotFoundException(Throwable error) {
-        for (Throwable current = error; current != null; current = current.getCause()) {
-            if (current instanceof android.content.pm.PackageManager.NameNotFoundException) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    /**
-     * android.app.AppGlobals.getPackageManager() returns the system's
-     * IPackageManager Binder directly; called from inside system_server that
-     * resolves to the real local instance, the same way
-     * ActivityManager.getService() does for AMS. This is tried first because
-     * it works even when no usable Context exists yet (confirmed on device:
-     * systemContext.getPackageManager() returned null in at least one call
-     * path, throwing an NPE from getPackagesForUid). The system Context path
-     * is kept as a fallback in case AppGlobals isn't available on some build.
-     *
-     * Both lookups below re-enter our own hooked getPackagesForUid
-     * (PackageManagerService/ComputerEngine). That hook filters hidden
-     * packages out for whatever the CURRENT Binder calling identity is —
-     * which, without clearing it first, is still the original caller's
-     * (e.g. shell uid 2000) here, since we're running inside its Binder
-     * transaction. That caused a self-inflicted gap: asking "does this uid
-     * have a hidden package?" filtered the hidden package out of the
-     * internal answer too, so this always returned null for a hidden
-     * package's uid, and killUid/setUidMode never fired even once their own
-     * uid-resolution bugs were fixed. Binder.clearCallingIdentity() sets the
-     * calling identity to this process's own (system_server, uid 1000),
-     * which isCallerExemptByUid treats as exempt (system, not the Settings
-     * process) — so the internal lookup sees the hidden package. Always
-     * restored in finally so the ongoing hook's real caller identity isn't
-     * altered for anything after this returns.
-     */
-    private static PackageNamesLookup resolvePackagesForUid(int uid) {
-        long token = Binder.clearCallingIdentity();
-        try {
-            try {
-                Class<?> appGlobalsCls = Class.forName("android.app.AppGlobals");
-                Object pmBinder = XposedHelpers.callStaticMethod(appGlobalsCls, "getPackageManager");
-                if (pmBinder != null) {
-                    Object result = XposedHelpers.callMethod(pmBinder, "getPackagesForUid", uid);
-                    if (result instanceof String[]) {
-                        String[] names = (String[]) result;
-                        return new PackageNamesLookup(
-                                names.length == 0 ? LookupStatus.NOT_FOUND : LookupStatus.FOUND,
-                                names);
-                    }
-                    if (result == null) {
-                        return new PackageNamesLookup(LookupStatus.NOT_FOUND, new String[0]);
-                    }
-                    throw new IllegalStateException("getPackagesForUid returned "
-                            + result.getClass().getName() + " instead of String[]");
-                }
-            } catch (Throwable t) {
-                if (loggedUidPackageResolveError.compareAndSet(false, true)) {
-                    XposedBridge.log(TAG + " resolvePackagesForUid: IPackageManager lookup "
-                            + "failed for uid=" + uid + ": " + t);
-                }
-                // Try the Context-based PackageManager path before declaring an error.
-            }
-
-            try {
-                Context context = getSystemContext();
-                if (context != null) {
-                    android.content.pm.PackageManager pm = context.getPackageManager();
-                    if (pm != null) {
-                        String[] names = pm.getPackagesForUid(uid);
-                        if (names == null || names.length == 0) {
-                            return new PackageNamesLookup(
-                                    LookupStatus.NOT_FOUND, new String[0]);
-                        }
-                        return new PackageNamesLookup(LookupStatus.FOUND, names);
-                    }
-                }
-                throw new IllegalStateException("system Context/PackageManager unavailable");
-            } catch (Throwable t) {
-                if (loggedUidPackageResolveError.compareAndSet(false, true)) {
-                    XposedBridge.log(TAG + " resolvePackagesForUid: fallback failed for uid="
-                            + uid + ": " + t);
-                }
-                return new PackageNamesLookup(LookupStatus.QUERY_ERROR, new String[0]);
-            }
-        } finally {
-            Binder.restoreCallingIdentity(token);
-        }
-    }
+    
 
     // ---------------------------------------------------------------------
     // AppOps. `appops set <pkg> <op> deny` (AppOpsService.setMode) and
