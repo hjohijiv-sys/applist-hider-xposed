@@ -1,0 +1,173 @@
+#!/usr/bin/env python3
+"""Semantic bytecode comparison for AppList Hider refactor phase 2."""
+import re
+import sys
+from pathlib import Path
+
+MOVED = {
+    "firstStringArg": "ArgExtractors",
+    "firstIntArg": "ArgExtractors",
+    "lastIntArg": "ArgExtractors",
+    "secondIntArg": "ArgExtractors",
+    "processNameIs": "ProcessNames",
+    "processName": "ProcessNames",
+    "resolveIsolatedOwnerUid": "ProcessNames",
+}
+ACCESS_RELAXED = {"getPackageManagerService", "logIsolatedResolveErrorOnce"}
+EXPECTED_ADDED = {
+    "com.personal.applisthider.ArgExtractors",
+    "com.personal.applisthider.ProcessNames",
+}
+
+
+def parse_dump(path):
+    chunks = re.split(r"(?m)^===== (.+?) =====\n", Path(path).read_text())
+    classes = {}
+    for index in range(1, len(chunks), 2):
+        class_name = chunks[index]
+        lines = chunks[index + 1].splitlines()
+        fields, methods = [], {}
+        current, body, in_methods = None, [], False
+
+        def save_method():
+            if current is not None:
+                methods[current] = "\n".join(body)
+
+        for line in lines:
+            is_method = bool(
+                re.match(r"^\s{2,}.*\([^;]*\);\s*$", line)
+                or re.match(r"^\s{2,}static \{\};\s*$", line)
+            )
+            if is_method:
+                save_method()
+                current, body, in_methods = line.strip(), [line], True
+            elif in_methods:
+                body.append(line)
+            elif (line.strip()
+                  and not line.strip().startswith("Compiled from")
+                  and not re.match(r"^(?:public |protected |private |abstract |final )*(?:class|interface|enum) ", line.strip())):
+                fields.append(line.strip())
+        save_method()
+        classes[class_name] = {"fields": fields, "methods": methods}
+    return classes
+
+
+def method_name(signature):
+    match = re.search(r"([\w$]+)\s*\(", signature)
+    return match.group(1) if match else signature
+
+
+def normalized_signature(signature):
+    if method_name(signature) in ACCESS_RELAXED:
+        return signature.replace("private static", "static", 1)
+    return signature
+
+
+def normalized_instructions(method_body):
+    raw, offsets = [], []
+    exception_rows = []
+    in_exception_table = False
+
+    for line in method_body.splitlines():
+        if "Exception table:" in line:
+            in_exception_table = True
+            continue
+        match = re.match(r"^\s*(\d+):\s+([a-z][a-z0-9_]*)\s*(.*?)\s*$", line)
+        if match:
+            in_exception_table = False
+            offsets.append(int(match.group(1)))
+            raw.append([match.group(2), match.group(3)])
+            continue
+        if in_exception_table:
+            row = re.match(r"^\s*(\d+)\s+(\d+)\s+(\d+)\s+(.*)$", line)
+            if row:
+                exception_rows.append((int(row.group(1)), int(row.group(2)), int(row.group(3)), row.group(4).strip()))
+
+    offset_to_index = {offset: index for index, offset in enumerate(offsets)}
+    normalized = []
+    for opcode, operand in raw:
+        if opcode == "ldc_w":
+            opcode = "ldc"
+        operand = re.sub(r"#\d+\s*", "", operand)
+        for helper in set(MOVED) | ACCESS_RELAXED:
+            operand = re.sub(
+                r"(?:com/personal/applisthider/(?:HiderModule|ArgExtractors|ProcessNames)\.)?"
+                + re.escape(helper) + r"(?=:)",
+                "EXTRACTED." + helper,
+                operand,
+            )
+        if opcode.startswith(("if", "goto", "goto_w", "jsr", "jsr_w")):
+            target = re.search(r"(-?\d+)$", operand)
+            if target:
+                value = int(target.group(1))
+                operand = operand[:target.start(1)] + "I" + str(offset_to_index.get(value, "?"))
+        normalized.append((opcode, operand.strip()))
+
+    normalized_exceptions = [
+        (offset_to_index.get(start, "?"), offset_to_index.get(end, "?"),
+         offset_to_index.get(target, "?"), kind)
+        for start, end, target, kind in exception_rows
+    ]
+    return normalized, normalized_exceptions
+
+
+def fail(message):
+    print("FAIL:", message, file=sys.stderr)
+    raise SystemExit(1)
+
+
+baseline = parse_dump(sys.argv[1])
+candidate = parse_dump(sys.argv[2])
+if set(candidate) - set(baseline) != EXPECTED_ADDED:
+    fail(f"unexpected added classes: {sorted(set(candidate) - set(baseline))}")
+if set(baseline) - set(candidate):
+    fail(f"removed classes: {sorted(set(baseline) - set(candidate))}")
+
+outer = "com.personal.applisthider.HiderModule"
+for class_name in sorted(baseline):
+    before, after = baseline[class_name], candidate[class_name]
+    if before["fields"] != after["fields"]:
+        fail(f"field/class declaration change in {class_name}")
+    before_methods = {normalized_signature(sig): body for sig, body in before["methods"].items()}
+    after_methods = {normalized_signature(sig): body for sig, body in after["methods"].items()}
+
+    if class_name in EXPECTED_ADDED:
+        if before_methods:
+            fail(f"new class unexpectedly existed in baseline: {class_name}")
+        continue
+
+    expected_signatures = {
+        signature for signature in before_methods
+        if not (class_name == outer and method_name(signature) in MOVED)
+    }
+    if set(after_methods) != expected_signatures:
+        fail(f"method inventory changed in {class_name}: "
+             f"missing={sorted(expected_signatures-set(after_methods))}, "
+             f"extra={sorted(set(after_methods)-expected_signatures)}")
+
+    for signature in expected_signatures:
+        if normalized_instructions(before_methods[signature]) != normalized_instructions(after_methods[signature]):
+            fail(f"instruction/exception-table change in {class_name}: {signature}")
+
+for helper, owner in MOVED.items():
+    old_matches = [body for sig, body in baseline[outer]["methods"].items() if method_name(sig) == helper]
+    new_class = "com.personal.applisthider." + owner
+    new_matches = [body for sig, body in candidate[new_class]["methods"].items() if method_name(sig) == helper]
+    if len(old_matches) != 1 or len(new_matches) != 1:
+        fail(f"expected exactly one moved method {helper}")
+    if normalized_instructions(old_matches[0]) != normalized_instructions(new_matches[0]):
+        fail(f"moved method body changed: {helper}")
+
+for class_name in EXPECTED_ADDED:
+    if candidate[class_name]["fields"]:
+        fail(f"new helper class has fields/state: {class_name}: {candidate[class_name]['fields']}")
+    simple_name = class_name.rsplit(".", 1)[1]
+    expected_names = {helper for helper, owner in MOVED.items() if owner == simple_name} | {simple_name}
+    actual_names = {method_name(signature) for signature in candidate[class_name]["methods"]}
+    if actual_names != expected_names:
+        fail(f"unexpected helper methods in {class_name}: {sorted(actual_names)}")
+
+print("PASS: phase 2 bytecode semantics preserved.")
+print("- Existing classes and fields unchanged; only ArgExtractors and ProcessNames added.")
+print("- All 7 extracted method bodies and exception tables match the baseline.")
+print("- All remaining method instruction sequences and exception tables match after constant-pool/offset normalization and approved helper-owner changes.")

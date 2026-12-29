@@ -1,0 +1,108 @@
+name: Phase 2 bytecode review
+
+on:
+  push:
+    branches:
+      - "refactor/organizacao"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  review:
+    name: Build release and produce phase 2 diff
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout candidate
+        uses: actions/checkout@v4
+        with:
+          path: candidate
+
+      - name: Checkout phase 1 reference
+        uses: actions/checkout@v4
+        with:
+          ref: bf02ef3ddbf59510a78302924d1558b185a7226e
+          path: phase1
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
+
+      - name: Install Android SDK packages
+        run: sdkmanager "platforms;android-31" "build-tools;30.0.3"
+
+      - name: Set up Gradle 7.5
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '7.5'
+
+      - name: Build both release variants
+        shell: bash
+        run: |
+          set -euo pipefail
+          gradle -p phase1 :app:assembleRelease --no-daemon
+          gradle -p candidate :app:assembleRelease --no-daemon
+
+      - name: Generate complete javap dumps and diff
+        shell: bash
+        run: |
+          set -euo pipefail
+          dump_classes() {
+            local project="$1"
+            local output="$2"
+            local marker="/com/personal/applisthider/HiderModule.class"
+            local matches=()
+            while IFS= read -r path; do matches+=("$path"); done < <(
+              find "$project/app/build/intermediates" -type f -path "*/com/personal/applisthider/HiderModule.class" | sort
+            )
+            if [[ "${#matches[@]}" -ne 1 ]]; then
+              echo "Expected one HiderModule.class in $project; found ${#matches[@]}" >&2
+              return 1
+            fi
+            local root="${matches[0]%$marker}"
+            mkdir -p "$output"
+            : > "$output/dump.txt"
+            : > "$output/classes.txt"
+            while IFS= read -r class_file; do
+              local relative="${class_file#"$root"/}"
+              local name="${relative%.class}"
+              name="${name//\//.}"
+              echo "$name" >> "$output/classes.txt"
+              local out="$output/current.out" err="$output/current.err"
+              if ! javap -classpath "$root" -c -p -constants "$name" > "$out" 2> "$err"; then
+                cat "$err" >&2
+                return 1
+              fi
+              if [[ -s "$err" ]]; then cat "$err" >&2; return 1; fi
+              { printf '\n===== %s =====\n' "$name"; cat "$out"; } >> "$output/dump.txt"
+            done < <(find "$root" -type f -name '*.class' | sort)
+            rm -f "$output/current.out" "$output/current.err"
+            sha256sum "$output/dump.txt" > "$output/dump.sha256"
+          }
+          dump_classes phase1 phase1-bytecode
+          dump_classes candidate candidate-bytecode
+          mkdir -p comparison
+          diff -u phase1-bytecode/classes.txt candidate-bytecode/classes.txt > comparison/classes.diff || true
+          diff -u phase1-bytecode/dump.txt candidate-bytecode/dump.txt > comparison/bytecode.diff || true
+          wc -l comparison/classes.diff comparison/bytecode.diff | tee comparison/diff-lines.txt
+          python3 candidate/.github/scripts/compare_phase2_bytecode.py phase1-bytecode/dump.txt candidate-bytecode/dump.txt | tee comparison/RESULT.txt
+
+      - name: Upload phase 2 review artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: phase-2-bytecode-review
+          path: |
+            phase1-bytecode/
+            candidate-bytecode/
+            comparison/
+          if-no-files-found: warn
+          retention-days: 90

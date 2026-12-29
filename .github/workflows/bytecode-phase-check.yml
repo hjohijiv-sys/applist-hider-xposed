@@ -1,9 +1,6 @@
 name: Phase 1 bytecode equivalence
 
 on:
-  push:
-    branches:
-      - "refactor/organizacao"
   workflow_dispatch:
 
 permissions:

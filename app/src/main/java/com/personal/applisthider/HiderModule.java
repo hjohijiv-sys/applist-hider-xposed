@@ -1,8 +1,17 @@
 package com.personal.applisthider;
 
 import java.io.BufferedReader;
-import java.io.File;
 import java.io.FileReader;
+
+import static com.personal.applisthider.ArgExtractors.firstStringArg;
+import static com.personal.applisthider.ArgExtractors.firstIntArg;
+import static com.personal.applisthider.ArgExtractors.lastIntArg;
+import static com.personal.applisthider.ArgExtractors.secondIntArg;
+import static com.personal.applisthider.ProcessNames.processName;
+import static com.personal.applisthider.ProcessNames.processNameIs;
+import static com.personal.applisthider.ProcessNames.resolveIsolatedOwnerUid;
+
+import java.io.File;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Method;
 import java.util.AbstractSet;
@@ -268,31 +277,9 @@ public class HiderModule implements IXposedHookLoadPackage {
     // PackageInfo, or ResolveInfo, depending on the hooked query.
     // ---------------------------------------------------------------------
 
-    private static boolean processNameIs(int pid, String expected) {
-        try (BufferedReader reader = new BufferedReader(
-                new FileReader("/proc/" + pid + "/cmdline"))) {
-            char[] buf = new char[256];
-            int n = reader.read(buf);
-            if (n <= 0) return false;
-            String cmdline = new String(buf, 0, n).split("\u0000")[0];
-            return expected.equals(cmdline);
-        } catch (Throwable t) {
-            return false;
-        }
-    }
 
     /** Process name from /proc/<pid>/cmdline, or "?" if unreadable (diagnostic logging only). */
-    private static String processName(int pid) {
-        try (BufferedReader reader = new BufferedReader(
-                new FileReader("/proc/" + pid + "/cmdline"))) {
-            char[] buf = new char[256];
-            int n = reader.read(buf);
-            if (n <= 0) return "?";
-            return new String(buf, 0, n).split("\u0000")[0];
-        } catch (Throwable t) {
-            return "?";
-        }
-    }
+
 
     /**
      * AppGlobals.getPackageManager() resolves to the local PackageManagerService
@@ -300,7 +287,7 @@ public class HiderModule implements IXposedHookLoadPackage {
      * for internal UID/package lookups; here it also gives access to the
      * framework-maintained mIsolatedOwners table.
      */
-    private static Object getPackageManagerService() {
+    static Object getPackageManagerService() {
         if (packageManagerService != null) return packageManagerService;
         try {
             Class<?> appGlobalsCls = Class.forName("android.app.AppGlobals");
@@ -317,7 +304,7 @@ public class HiderModule implements IXposedHookLoadPackage {
         }
     }
 
-    private static void logIsolatedResolveErrorOnce(String message) {
+    static void logIsolatedResolveErrorOnce(String message) {
         if (loggedIsolatedResolveError.compareAndSet(false, true)) {
             XposedBridge.log(TAG + " resolveIsolatedOwnerUid: " + message);
         }
@@ -333,39 +320,7 @@ public class HiderModule implements IXposedHookLoadPackage {
      * monitor on older layouts. The lock is reentrant when this query already
      * runs inside a PackageManager critical section.
      */
-    private static Integer resolveIsolatedOwnerUid(int isolatedUid) {
-        Object pms = getPackageManagerService();
-        if (pms == null) return null;
 
-        try {
-            Object lock = null;
-            try {
-                lock = XposedHelpers.getObjectField(pms, "mLock");
-            } catch (Throwable ignored) { }
-            if (lock == null) {
-                try {
-                    lock = XposedHelpers.getObjectField(pms, "mPackages");
-                } catch (Throwable ignored) { }
-            }
-            if (lock == null) {
-                logIsolatedResolveErrorOnce("PackageManagerService lock (mLock/mPackages) not found");
-                return null;
-            }
-
-            synchronized (lock) {
-                Object isolatedOwners = XposedHelpers.getObjectField(pms, "mIsolatedOwners");
-                Object owner = XposedHelpers.callMethod(
-                        isolatedOwners, "get", isolatedUid, -1);
-                if (owner instanceof Integer && ((Integer) owner) >= 0) {
-                    return (Integer) owner;
-                }
-            }
-            return null;
-        } catch (Throwable t) {
-            logIsolatedResolveErrorOnce("PackageManagerService mIsolatedOwners lookup failed: " + t);
-            return null;
-        }
-    }
 
     /**
      * android.app.ActivityThread.currentActivityThread().getSystemContext()
@@ -3858,19 +3813,7 @@ public class HiderModule implements IXposedHookLoadPackage {
                 "unsupported resetAllModes userId=" + requestedUserId);
     }
 
-    private static String firstStringArg(Object[] args) {
-        for (Object arg : args) {
-            if (arg instanceof String) return (String) arg;
-        }
-        return null;
-    }
 
-    private static Integer firstIntArg(Object[] args) {
-        for (Object arg : args) {
-            if (arg instanceof Integer) return (Integer) arg;
-        }
-        return null;
-    }
 
     /**
      * Returns the SECOND Integer argument found (by position in the args
@@ -3878,26 +3821,8 @@ public class HiderModule implements IXposedHookLoadPackage {
      * leading int is something other than the uid/appId we actually want
      * (e.g. setUidMode(code, uid, mode) — code comes first).
      */
-    private static Integer lastIntArg(Object[] args) {
-        Integer result = null;
-        for (Object arg : args) {
-            if (arg instanceof Integer) result = (Integer) arg;
-        }
-        return result;
-    }
 
-    private static Integer secondIntArg(Object[] args) {
-        boolean sawFirst = false;
-        for (Object arg : args) {
-            if (!(arg instanceof Integer)) continue;
-            if (!sawFirst) {
-                sawFirst = true;
-                continue;
-            }
-            return (Integer) arg;
-        }
-        return null;
-    }
+
 
     // ---------------------------------------------------------------------
     // Runtime permission revocation. revokeRuntimePermission removes a
