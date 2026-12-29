@@ -763,11 +763,79 @@ public class HiderModule implements IXposedHookLoadPackage {
     }
 
     /**
-     * Blocks forceStopPackage(String, int) and killBackgroundProcesses(String, int)
-     * on ActivityManagerService for hidden packages, unless the caller is uid 0
-     * (root). These methods only receive a package name, not an info object
-     * with a uid, so there's no cheap self-exemption here; "only root" is
-     * also exactly what was asked for this pair.
+     * Resolves the exact ProcessRecord selected by Android 12's
+     * AppErrors.scheduleAppCrashLocked(). A null result means that Android
+     * itself would find no process and therefore perform no crash.
+     *
+     * Any structural/metadata lookup failure throws so the caller can fail
+     * closed rather than allowing a potentially hidden process to be crashed.
+     */
+    private static Object resolveCrashTargetProcess(
+            Object ams, int uid, int initialPid, String packageName, int userId)
+            throws Throwable {
+        if (ams == null) throw new IllegalStateException("ActivityManagerService unavailable");
+        Object pidMap = XposedHelpers.getObjectField(ams, "mPidsSelfLocked");
+        if (pidMap == null) throw new IllegalStateException("mPidsSelfLocked unavailable");
+
+        synchronized (pidMap) {
+            Object selected = null;
+            int size = ((Number) XposedHelpers.callMethod(pidMap, "size")).intValue();
+            for (int i = 0; i < size; i++) {
+                Object process = XposedHelpers.callMethod(pidMap, "valueAt", i);
+                if (process == null) {
+                    throw new IllegalStateException("null ProcessRecord in PID map at index " + i);
+                }
+
+                int processUid = XposedHelpers.getIntField(process, "uid");
+                if (uid >= 0 && processUid != uid) continue;
+
+                int processPid = ((Number) XposedHelpers.callMethod(process, "getPid"))
+                        .intValue();
+                if (processPid == initialPid) {
+                    selected = process;
+                    break;
+                }
+
+                if (packageName != null) {
+                    Object pkgList = XposedHelpers.callMethod(process, "getPkgList");
+                    boolean containsPackage;
+                    if (pkgList instanceof Map) {
+                        containsPackage = ((Map<?, ?>) pkgList).containsKey(packageName);
+                    } else {
+                        // Some Android 12 vendor builds expose a non-Map
+                        // getPkgList(); use ProcessRecord.getPackageList()
+                        // as the stable String[] representation instead.
+                        Object packageArray = XposedHelpers.callMethod(process, "getPackageList");
+                        if (!(packageArray instanceof String[])) {
+                            throw new IllegalStateException(
+                                    "ProcessRecord package list has unsupported type: "
+                                            + (pkgList == null ? "null"
+                                            : pkgList.getClass().getName()));
+                        }
+                        containsPackage = false;
+                        for (String name : (String[]) packageArray) {
+                            if (packageName.equals(name)) {
+                                containsPackage = true;
+                                break;
+                            }
+                        }
+                    }
+                    int processUserId = XposedHelpers.getIntField(process, "userId");
+                    if (containsPackage && (userId < 0 || processUserId == userId)) {
+                        // Match AppErrors: keep the last package/user match.
+                        selected = process;
+                    }
+                }
+            }
+            return selected;
+        }
+    }
+
+    /**
+     * Blocks forceStopPackage(String, int), killBackgroundProcesses(String, int),
+     * and crashApplicationWithType(...) for hidden packages. Crash target
+     * resolution mirrors AppErrors.scheduleAppCrashLocked(), including its
+     * PID-first path where packageName may be null.
      */
     private void hookActivityManagerService(XC_LoadPackage.LoadPackageParam lpparam,
                                             Set<String> hidden) {
@@ -778,9 +846,11 @@ public class HiderModule implements IXposedHookLoadPackage {
             int count = 0;
             int forceStopCount = 0;
             int killBackgroundCount = 0;
+            int crashCount = 0;
             for (Method method : cls.getDeclaredMethods()) {
                 String methodName = method.getName();
                 Class<?>[] types = method.getParameterTypes();
+
                 boolean isForceStop = "forceStopPackage".equals(methodName)
                         && java.lang.reflect.Modifier.isPublic(method.getModifiers())
                         && method.getReturnType() == void.class
@@ -789,23 +859,65 @@ public class HiderModule implements IXposedHookLoadPackage {
                         && types[1] == int.class;
                 boolean isKillBackground = "killBackgroundProcesses".equals(methodName)
                         && types.length > 0 && types[0] == String.class;
-                if (!isForceStop && !isKillBackground) continue;
+                boolean isCrash = "crashApplicationWithType".equals(methodName)
+                        && method.getReturnType() == void.class
+                        && types.length == 7
+                        && types[0] == int.class
+                        && types[1] == int.class
+                        && types[2] == String.class
+                        && types[3] == int.class
+                        && types[4] == String.class
+                        && types[5] == boolean.class
+                        && types[6] == int.class;
+                if (!isForceStop && !isKillBackground && !isCrash) continue;
 
                 XposedBridge.hookMethod(method, new XC_MethodHook() {
                     @Override
                     protected void beforeHookedMethod(MethodHookParam param) {
                         try {
-                            String packageName = (String) param.args[0];
-                            if (packageName == null || !hidden.contains(packageName)) return;
+                            if (isCrash) {
+                                // The list must be authoritative before deciding
+                                // that a crash target is safe.
+                                if (!HiddenListStore.isAvailable()) {
+                                    XposedBridge.log(TAG + " blocked crashApplicationWithType: "
+                                            + "hidden list unavailable; fail-closed");
+                                    param.setResult(null);
+                                    return;
+                                }
 
-                            // Sections 9.2 and 9.5: no privileged caller exemption.
+                                int uid = (Integer) param.args[0];
+                                int initialPid = (Integer) param.args[1];
+                                String packageName = (String) param.args[2];
+                                int userId = (Integer) param.args[3];
+                                Object process = resolveCrashTargetProcess(
+                                        param.thisObject, uid, initialPid, packageName, userId);
+                                // No selected process means Android's original
+                                // implementation would also do nothing.
+                                if (process == null) return;
+
+                                if (processContainsHiddenPackage(process, hidden)) {
+                                    XposedBridge.log(TAG + " blocked crashApplicationWithType"
+                                            + " for hidden process " + process
+                                            + " (uid=" + uid + ", pid=" + initialPid
+                                            + ", package=" + packageName + ", user=" + userId
+                                            + ") from uid=" + Binder.getCallingUid());
+                                    param.setResult(null);
+                                }
+                                return;
+                            }
+
+                            String targetPackage = (String) param.args[0];
+                            if (targetPackage == null || !hidden.contains(targetPackage)) return;
+
+                            // No privileged caller exemption applies to these
+                            // destructive operations on hidden packages.
                             XposedBridge.log(TAG + " blocked " + param.method.getName()
-                                    + " of " + packageName
+                                    + " of " + targetPackage
                                     + " from uid=" + Binder.getCallingUid());
                             param.setResult(null);
                         } catch (Throwable t) {
-                            XposedBridge.log(TAG + " " + method.getName()
-                                    + " enforcement check failed; blocking: " + t);
+                            XposedBridge.log(TAG + " " + param.method.getName()
+                                    + " enforcement check failed; blocking (fail-closed): " + t);
                             setEnforcementBlockedResult(param);
                         }
                     }
@@ -813,20 +925,24 @@ public class HiderModule implements IXposedHookLoadPackage {
                 count++;
                 if (isForceStop) forceStopCount++;
                 if (isKillBackground) killBackgroundCount++;
+                if (isCrash) crashCount++;
             }
             HookStatusStore.record("ActivityManagerService",
-                    forceStopCount > 0 && killBackgroundCount > 0,
+                    forceStopCount > 0 && killBackgroundCount > 0 && crashCount > 0,
                     "forceStopPackage=" + forceStopCount
-                            + ", killBackgroundProcesses=" + killBackgroundCount);
-            XposedBridge.log(TAG + " ActivityManagerService hooks: stop/kill=" + count
-                    + " (forceStopPackage=" + forceStopCount
-                    + ", killBackgroundProcesses=" + killBackgroundCount + ")");
-            if (count == 0) {
+                            + ", killBackgroundProcesses=" + killBackgroundCount
+                            + ", crashApplicationWithType=" + crashCount);
+            XposedBridge.log(TAG + " ActivityManagerService hooks: stop/kill/crash=" + count);
+            if (count == 0 || crashCount == 0) {
                 XposedBridge.log(TAG
-                        + " WARNING: forceStopPackage/killBackgroundProcesses not found");
+                        + " WARNING: one or more ActivityManagerService hooks not found"
+                        + " (forceStop=" + forceStopCount
+                        + ", killBackground=" + killBackgroundCount
+                        + ", crash=" + crashCount + ")");
             }
         } catch (Throwable t) {
-            HookStatusStore.record("ActivityManagerService", false, "installation error: " + t.getClass().getSimpleName());
+            HookStatusStore.record("ActivityManagerService", false,
+                    "installation error: " + t.getClass().getSimpleName());
             XposedBridge.log(TAG + " failed to hook ActivityManagerService: " + t);
         }
     }
