@@ -127,7 +127,7 @@ def normalized_instructions(method_body):
             )
         for field in ACCESS_RELAXED_FIELDS:
             operand = re.sub(
-                r"com/personal/applisthider/HiderModule\\." + re.escape(field) + r"(?=:)",
+                r"com/personal/applisthider/HiderModule\." + re.escape(field) + r"(?=:)",
                 field,
                 operand,
             )
