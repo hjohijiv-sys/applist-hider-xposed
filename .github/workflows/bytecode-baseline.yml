@@ -1,0 +1,84 @@
+name: Baseline bytecode dump
+
+on:
+  push:
+    branches:
+      - tools/bytecode-baseline-workflow
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  baseline:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout exact baseline
+        uses: actions/checkout@v4
+        with:
+          ref: 7b5ff060eb647f0edc6a007faf8523faa021ca37
+
+      - name: Verify baseline commit
+        shell: bash
+        run: |
+          set -euo pipefail
+          actual="$(git rev-parse HEAD)"
+          expected="7b5ff060eb647f0edc6a007faf8523faa021ca37"
+          test "$actual" = "$expected"
+          printf 'Baseline commit: %s\n' "$actual" | tee baseline-commit.txt
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK packages
+        run: |
+          sdkmanager "platforms;android-31" "build-tools;30.0.3"
+
+      - name: Set up Gradle 7.5
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '7.5'
+
+      - name: Build release baseline
+        run: gradle :app:assembleRelease --no-daemon
+
+      - name: Generate bytecode dump
+        shell: bash
+        run: |
+          set -euo pipefail
+          module_class="$(find app/build/intermediates -type f -name HiderModule.class -print -quit)"
+          if [[ -z "$module_class" ]]; then
+            echo "HiderModule.class was not produced" >&2
+            exit 1
+          fi
+          classes_dir="$(dirname "$module_class")"
+          mkdir -p bytecode-baseline
+          : > bytecode-baseline/dump_baseline.txt
+
+          while IFS= read -r class_file; do
+            class_name="${class_file#"$classes_dir"/}"
+            class_name="${class_name%.class}"
+            class_name="${class_name//\//.}"
+            {
+              printf '\n===== %s =====\n' "$class_name"
+              javap -classpath "$classes_dir" -c -p -constants "$class_name"
+            } >> bytecode-baseline/dump_baseline.txt
+          done < <(find "$classes_dir" -type f -name '*.class' | sort)
+
+          cp baseline-commit.txt bytecode-baseline/
+          sha256sum bytecode-baseline/dump_baseline.txt > bytecode-baseline/dump_baseline.sha256
+          sha256sum -c bytecode-baseline/dump_baseline.sha256
+
+      - name: Upload baseline artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: applist-hider-bytecode-baseline-7b5ff06
+          path: bytecode-baseline/
+          if-no-files-found: error
+          retention-days: 90
