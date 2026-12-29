@@ -929,12 +929,30 @@ public class HiderModule implements IXposedHookLoadPackage {
 
                 if (packageName != null) {
                     Object pkgList = XposedHelpers.callMethod(process, "getPkgList");
-                    if (!(pkgList instanceof Map)) {
-                        throw new IllegalStateException("ProcessRecord.getPkgList() is not a Map");
+                    boolean containsPackage;
+                    if (pkgList instanceof Map) {
+                        containsPackage = ((Map<?, ?>) pkgList).containsKey(packageName);
+                    } else {
+                        // Some Android 12 vendor builds expose a non-Map
+                        // getPkgList(); use ProcessRecord.getPackageList()
+                        // as the stable String[] representation instead.
+                        Object packageArray = XposedHelpers.callMethod(process, "getPackageList");
+                        if (!(packageArray instanceof String[])) {
+                            throw new IllegalStateException(
+                                    "ProcessRecord package list has unsupported type: "
+                                            + (pkgList == null ? "null"
+                                            : pkgList.getClass().getName()));
+                        }
+                        containsPackage = false;
+                        for (String name : (String[]) packageArray) {
+                            if (packageName.equals(name)) {
+                                containsPackage = true;
+                                break;
+                            }
+                        }
                     }
                     int processUserId = XposedHelpers.getIntField(process, "userId");
-                    if (((Map<?, ?>) pkgList).containsKey(packageName)
-                            && (userId < 0 || processUserId == userId)) {
+                    if (containsPackage && (userId < 0 || processUserId == userId)) {
                         // Match AppErrors: keep the last package/user match.
                         selected = process;
                     }
