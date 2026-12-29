@@ -1,0 +1,164 @@
+name: Phase 1 bytecode equivalence
+
+on:
+  push:
+    branches:
+      - "refactor/organizacao"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bytecode-phase-check-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  compare:
+    name: Build release and compare bytecode
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout candidate
+        uses: actions/checkout@v4
+        with:
+          path: candidate
+
+      - name: Checkout exact baseline
+        uses: actions/checkout@v4
+        with:
+          ref: 7b5ff060eb647f0edc6a007faf8523faa021ca37
+          path: baseline
+
+      - name: Verify source revisions
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git -C baseline rev-parse HEAD)" = "7b5ff060eb647f0edc6a007faf8523faa021ca37"
+          test "$(git -C candidate rev-parse HEAD)" = "${GITHUB_SHA}"
+          {
+            echo "baseline=$(git -C baseline rev-parse HEAD)"
+            echo "candidate=$(git -C candidate rev-parse HEAD)"
+          } | tee revisions.txt
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
+
+      - name: Install Android SDK packages
+        run: sdkmanager "platforms;android-31" "build-tools;30.0.3"
+
+      - name: Set up Gradle 7.5
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '7.5'
+
+      - name: Build both release variants
+        shell: bash
+        run: |
+          set -euo pipefail
+          gradle -p baseline :app:assembleRelease --no-daemon
+          gradle -p candidate :app:assembleRelease --no-daemon
+
+      - name: Generate complete javap dumps
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          dump_classes() {
+            local project="$1"
+            local output="$2"
+            local marker="/com/personal/applisthider/HiderModule.class"
+            local matches=()
+            while IFS= read -r path; do
+              matches+=("$path")
+            done < <(find "$project/app/build/intermediates" -type f -path "*/com/personal/applisthider/HiderModule.class" | sort)
+
+            if [[ "${#matches[@]}" -ne 1 ]]; then
+              echo "Expected exactly one HiderModule.class under $project; found ${#matches[@]}" >&2
+              printf '%s\n' "${matches[@]}" >&2
+              return 1
+            fi
+
+            local module_class="${matches[0]}"
+            local classes_root="${module_class%$marker}"
+            if [[ "$classes_root" == "$module_class" || ! -d "$classes_root" ]]; then
+              echo "Could not derive classes root from $module_class" >&2
+              return 1
+            fi
+
+            mkdir -p "$output"
+            : > "$output/dump.txt"
+            : > "$output/classes.txt"
+
+            while IFS= read -r class_file; do
+              local relative="${class_file#"$classes_root"/}"
+              local class_name="${relative%.class}"
+              class_name="${class_name//\//.}"
+              printf '%s\n' "$class_name" >> "$output/classes.txt"
+
+              local javap_out="$output/current.javap"
+              local javap_err="$output/current.stderr"
+              if ! javap -classpath "$classes_root" -c -p -constants "$class_name" > "$javap_out" 2> "$javap_err"; then
+                echo "javap failed for $project:$class_name" >&2
+                cat "$javap_err" >&2
+                return 1
+              fi
+              if [[ -s "$javap_err" ]]; then
+                echo "javap emitted warnings/errors for $project:$class_name" >&2
+                cat "$javap_err" >&2
+                return 1
+              fi
+              {
+                printf '\n===== %s =====\n' "$class_name"
+                cat "$javap_out"
+              } >> "$output/dump.txt"
+            done < <(find "$classes_root" -type f -name '*.class' | sort)
+
+            rm -f "$output/current.javap" "$output/current.stderr"
+            sha256sum "$output/dump.txt" > "$output/dump.sha256"
+            sha256sum "$output/classes.txt" > "$output/classes.sha256"
+          }
+
+          dump_classes baseline baseline-bytecode
+          dump_classes candidate candidate-bytecode
+          cp revisions.txt baseline-bytecode/
+          cp revisions.txt candidate-bytecode/
+
+      - name: Compare class inventory and bytecode
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p comparison
+          if ! diff -u baseline-bytecode/classes.txt candidate-bytecode/classes.txt > comparison/classes.diff; then
+            echo "Compiled class inventory differs." >&2
+            cat comparison/classes.diff >&2
+            exit 1
+          fi
+          if ! diff -u baseline-bytecode/dump.txt candidate-bytecode/dump.txt > comparison/bytecode.diff; then
+            echo "Bytecode differs from baseline; phase 1 is not validated." >&2
+            cat comparison/bytecode.diff >&2
+            exit 1
+          fi
+          echo "PASS: compiled class inventory and javap bytecode are identical." | tee comparison/RESULT.txt
+          cp baseline-bytecode/dump.sha256 comparison/baseline-dump.sha256
+          cp candidate-bytecode/dump.sha256 comparison/candidate-dump.sha256
+
+      - name: Upload comparison artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: phase-1-bytecode-comparison
+          path: |
+            revisions.txt
+            baseline-bytecode/
+            candidate-bytecode/
+            comparison/
+          if-no-files-found: warn
+          retention-days: 90
