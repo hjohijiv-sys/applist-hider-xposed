@@ -51,8 +51,11 @@ def parse_dump(path):
 
         for line in lines:
             is_method = bool(
-                re.match(r"^\s{2,}.*\([^;]*\);\s*$", line)
-                or re.match(r"^\s{2,}static \{\};\s*$", line)
+                not re.match(r"^\\s*\\d+:", line)
+                and (
+                    re.match(r"^\\s{2,}.*\\([^;]*\\);\\s*$", line)
+                    or re.match(r"^\\s{2,}static \\{\\};\\s*$", line)
+                )
             )
             if is_method:
                 save_method()
