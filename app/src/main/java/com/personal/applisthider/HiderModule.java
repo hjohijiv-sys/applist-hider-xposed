@@ -115,7 +115,7 @@ public class HiderModule implements IXposedHookLoadPackage {
 
     enum LookupStatus { FOUND, NOT_FOUND, QUERY_ERROR }
 
-    private static final class HiddenPackageLookup {
+    static final class HiddenPackageLookup {
         final LookupStatus status;
         final String packageName;
 
@@ -161,7 +161,7 @@ public class HiderModule implements IXposedHookLoadPackage {
      * Supplies a safe result for a blocked enforcement hook. All methods
      * covered here are void, boolean, or String[]-returning framework APIs.
      */
-    private static void setEnforcementBlockedResult(XC_MethodHook.MethodHookParam param) {
+    static void setEnforcementBlockedResult(XC_MethodHook.MethodHookParam param) {
         Class<?> returnType = ((Method) param.method).getReturnType();
         if (returnType == boolean.class || returnType == Boolean.class) {
             param.setResult(false);
@@ -244,7 +244,7 @@ public class HiderModule implements IXposedHookLoadPackage {
         hookClearUserData(lpparam, hidden);
         hookKillExtras(lpparam, hidden);
         hookAppOps(lpparam, hidden);
-        hookRevokePermission(lpparam, hidden);
+        RevokePermissionHook.hookRevokePermission(lpparam, hidden);
         hookEnableSuspendHidden(lpparam, hidden);
         hookNetworkPolicyManagerService(lpparam);
         AppHibernationHook.hookAppHibernationService(lpparam, hidden);
@@ -576,7 +576,7 @@ public class HiderModule implements IXposedHookLoadPackage {
      * This lets tests reach the real operation and exercise the hook's normal
      * block branch instead of relying on PackageManager visibility filtering.
      */
-    private static boolean isEnforcementHiddenPackage(String packageName, Set<String> hidden) {
+    static boolean isEnforcementHiddenPackage(String packageName, Set<String> hidden) {
         if (packageName == null) return false;
         if (hidden.contains(packageName)) return true;
         return Binder.getCallingUid() == 2000
@@ -1977,7 +1977,7 @@ public class HiderModule implements IXposedHookLoadPackage {
      * Resolves whether `uid` belongs to a hidden package. A successful lookup
      * with no hidden package is NOT_FOUND; an unsuccessful lookup is QUERY_ERROR.
      */
-    private static HiddenPackageLookup firstHiddenPackageForUid(
+    static HiddenPackageLookup firstHiddenPackageForUid(
             int uid, Set<String> hidden) {
         PackageNamesLookup result = resolvePackagesForUid(uid);
         if (result.status == LookupStatus.QUERY_ERROR) {
@@ -3336,107 +3336,6 @@ public class HiderModule implements IXposedHookLoadPackage {
     // argument across both the public and the *Internal overload.
     // ---------------------------------------------------------------------
 
-    private void hookRevokePermission(XC_LoadPackage.LoadPackageParam lpparam,
-                                      Set<String> hidden) {
-        HookStatusStore.begin("RevokePermission");
-        String[] classes = {
-                "com.android.server.pm.permission.PermissionManagerService",
-                "com.android.server.pm.permission.PermissionManagerServiceImpl",
-                "com.android.server.pm.PackageManagerService"
-        };
-        String[] methodNames = {"revokeRuntimePermission", "revokeRuntimePermissionInternal"};
-
-        int revokeCount = 0, revokeInternalCount = 0;
-        int totalCount = 0;
-        for (String className : classes) {
-            Class<?> cls;
-            try {
-                cls = XposedHelpers.findClass(className, lpparam.classLoader);
-            } catch (Throwable t) {
-                continue;
-            }
-
-            int count = 0;
-            for (Method method : cls.getDeclaredMethods()) {
-                boolean match = false;
-                for (String name : methodNames) {
-                    if (name.equals(method.getName())) { match = true; break; }
-                }
-                if (!match) continue;
-                Class<?>[] types = method.getParameterTypes();
-                if (types.length == 0 || types[0] != String.class) continue;
-
-                XposedBridge.hookMethod(method, new XC_MethodHook() {
-                    @Override
-                    protected void beforeHookedMethod(MethodHookParam param) {
-                        try {
-                            String packageName = (String) param.args[0];
-                            if (packageName == null) return;
-                            // Section 9.5: no root exemption for permission revocation.
-                            boolean protectsHiddenPackage = isEnforcementHiddenPackage(packageName, hidden);
-                            Integer userId = lastIntArg(param.args);
-                            boolean lookupFailed = false;
-                            if (!protectsHiddenPackage) {
-                                if (userId == null) {
-                                    lookupFailed = true;
-                                } else {
-                                    PackageUidLookup uidLookup =
-                                            resolvePackageUid(packageName, userId);
-                                    if (uidLookup.status == LookupStatus.QUERY_ERROR) {
-                                        lookupFailed = true;
-                                    } else if (uidLookup.status == LookupStatus.FOUND) {
-                                        HiddenPackageLookup hiddenLookup =
-                                                firstHiddenPackageForUid(uidLookup.uid, hidden);
-                                        if (hiddenLookup.status == LookupStatus.QUERY_ERROR) {
-                                            lookupFailed = true;
-                                        } else {
-                                            protectsHiddenPackage =
-                                                    hiddenLookup.status == LookupStatus.FOUND;
-                                        }
-                                    }
-                                }
-                            }
-                            if (lookupFailed) {
-                                XposedBridge.log(TAG + " blocked " + param.method.getName()
-                                        + " because package/UID lookup failed for "
-                                        + packageName + " (user=" + userId + ")");
-                                param.setResult(null);
-                                return;
-                            }
-                            if (!protectsHiddenPackage) return;
-
-                            XposedBridge.log(TAG + " blocked " + param.method.getName()
-                                    + " on " + packageName
-                                    + " because its UID also owns a hidden package"
-                                    + " (user=" + userId + ", caller="
-                                    + Binder.getCallingUid() + ")");
-                            param.setResult(null);
-                        } catch (Throwable t) {
-                            XposedBridge.log(TAG + " " + method.getName()
-                                    + " enforcement check failed; blocking: " + t);
-                            setEnforcementBlockedResult(param);
-                        }
-                    }
-                });
-                count++;
-                if ("revokeRuntimePermission".equals(method.getName())) revokeCount++;
-                if ("revokeRuntimePermissionInternal".equals(method.getName())) revokeInternalCount++;
-            }
-            if (count > 0) {
-                XposedBridge.log(TAG + " " + className + " hooks: revokeRuntimePermission="
-                        + count);
-            }
-            totalCount += count;
-        }
-        HookStatusStore.record("RevokePermission",
-                revokeCount > 0,
-                "revokeRuntimePermission=" + revokeCount
-                        + ", revokeRuntimePermissionInternal=" + revokeInternalCount);
-        if (totalCount == 0) {
-            XposedBridge.log(TAG + " WARNING: revokeRuntimePermission not found on any"
-                    + " of the candidate classes");
-        }
-    }
 
     // ---------------------------------------------------------------------
     // Disable / suspend / hide-from-PM. The target app may manage its own

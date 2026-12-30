@@ -4,7 +4,7 @@ import re
 import sys
 from pathlib import Path
 
-INSTANCE_HOOKS = {"hookAppHibernationService", "hookUsageStatsService"}
+INSTANCE_HOOKS = {"hookAppHibernationService", "hookUsageStatsService", "hookRevokePermission"}
 
 MOVED = {
     "firstStringArg": "ArgExtractors",
@@ -28,8 +28,9 @@ MOVED = {
     "getActivityManagerService": "CallerExemptions",
     "hookAppHibernationService": "AppHibernationHook",
     "hookUsageStatsService": "UsageStatsHook",
+    "hookRevokePermission": "RevokePermissionHook",
 }
-ACCESS_RELAXED = {"getPackageManagerService", "logIsolatedResolveErrorOnce", "getSystemContext", "runAppHibernationFailClosedSelfTestIfRequested"} | set(MOVED)
+ACCESS_RELAXED = {"getPackageManagerService", "logIsolatedResolveErrorOnce", "getSystemContext", "runAppHibernationFailClosedSelfTestIfRequested", "setEnforcementBlockedResult", "isEnforcementHiddenPackage", "firstHiddenPackageForUid"} | set(MOVED)
 EXPECTED_ADDED = {
     "com.personal.applisthider.ArgExtractors",
     "com.personal.applisthider.ProcessNames",
@@ -37,6 +38,7 @@ EXPECTED_ADDED = {
     "com.personal.applisthider.CallerExemptions",
     "com.personal.applisthider.AppHibernationHook",
     "com.personal.applisthider.UsageStatsHook",
+    "com.personal.applisthider.RevokePermissionHook",
 }
 
 
@@ -186,7 +188,7 @@ def normalized_instructions(method_body, local_slot_delta=0, normalize_extracted
         operand = re.sub(r"#\d+\s*", "", operand)
         for helper in set(MOVED) | ACCESS_RELAXED:
             operand = re.sub(
-                r"(?:com/personal/applisthider/(?:HiderModule|AppHibernationHook|UsageStatsHook|ArgExtractors|ProcessNames|UidResolution|CallerExemptions)\.)?"
+                r"(?:com/personal/applisthider/(?:HiderModule|AppHibernationHook|UsageStatsHook|RevokePermissionHook|ArgExtractors|ProcessNames|UidResolution|CallerExemptions)\.)?"
                 + re.escape(helper) + r"(?=:)",
                 "EXTRACTED." + helper,
                 operand,
@@ -209,25 +211,23 @@ def normalized_instructions(method_body, local_slot_delta=0, normalize_extracted
                 fail("expected instance receiver before extracted AppHibernation hook call")
             opcode = "invokestatic"
         if (normalize_extracted_hook_constructor and opcode == "invokespecial"
-                and re.search(r'HiderModule\$(?:11|12)\."<init>":', operand)
-                and "(Lcom/personal/applisthider/HiderModule;Ljava/util/Set;)V" in operand):
+                and re.search(r'HiderModule\$(?:11|12|23)\."<init>":', operand)
+                and "(Lcom/personal/applisthider/HiderModule;Ljava/util/Set;" in operand):
+            # RevokePermission also captures the reflected Method argument.
+            captured_method = "Ljava/lang/reflect/Method;" in operand
+            captured_loads = [("aload", "2"), ("aload", "17")] if captured_method else [("aload", "2")]
             if apply_class_renames:
-                # The extracted anonymous class no longer captures HiderModule.
-                # Its constructor receives only the Set argument (slot 2 after
-                # the enclosing hook method's local-slot normalization).
-                if not normalized or normalized[-1][:2] != ("aload", "2"):
+                if len(normalized) < len(captured_loads) or normalized[-len(captured_loads):] != captured_loads:
                     fail("unexpected extracted anonymous constructor argument sequence")
             else:
-                # Baseline constructor call passes both the enclosing instance
-                # and the captured Set; remove only the enclosing-instance load.
-                if (len(normalized) < 2
-                        or normalized[-2][:2] != ("aload", "0")
-                        or normalized[-1][:2] != ("aload", "2")):
+                outer_index = len(normalized) - len(captured_loads) - 1
+                if outer_index < 0 or normalized[outer_index][:2] != ("aload", "0"):
                     fail("unexpected baseline captured-outer constructor argument sequence")
-                normalized.pop(-2)
+                normalized.pop(outer_index)
             operand = operand.replace(
-                "(Lcom/personal/applisthider/HiderModule;Ljava/util/Set;)V",
-                "(Ljava/util/Set;)V",
+                "(Lcom/personal/applisthider/HiderModule;Ljava/util/Set;",
+                "(Ljava/util/Set;",
+                1,
             )
 
         if opcode in {"tableswitch", "lookupswitch"}:
@@ -263,9 +263,11 @@ def normalized_instructions(method_body, local_slot_delta=0, normalize_extracted
     return normalized_with_branches, normalized_exceptions
 
 
-def normalized_class_header(header, apply_class_renames=False):
+def normalized_class_header(header, apply_class_renames=False, class_name=None):
     if header is None:
         fail("missing class declaration")
+    if class_name == "com.personal.applisthider.HiderModule$HiddenPackageLookup":
+        header = header.replace("private static final class", "static final class", 1)
     return replace_class_names_once(header) if apply_class_renames else header
 
 def fail(message):
@@ -276,18 +278,24 @@ def fail(message):
 baseline = parse_dump(sys.argv[1])
 candidate = parse_dump(sys.argv[2])
 
-# Moving the AppHibernation and UsageStats anonymous hooks out of HiderModule
-# removes baseline classes $12 and $11 respectively. Restore all remaining
+# Moving AppHibernation, UsageStats, and RevokePermission hooks out of HiderModule
+# removes baseline classes $12, $11, and $23 respectively. Restore the remaining
 # anonymous classes to their original baseline identities.
 class_renames = {
     "com.personal.applisthider.UsageStatsHook$1":
         "com.personal.applisthider.HiderModule$11",
     "com.personal.applisthider.AppHibernationHook$1":
         "com.personal.applisthider.HiderModule$12",
+    "com.personal.applisthider.RevokePermissionHook$1":
+        "com.personal.applisthider.HiderModule$23",
 }
-for old_number in range(13, 29):
+for old_number in range(13, 23):
     class_renames[
         "com.personal.applisthider.HiderModule$" + str(old_number - 2)
+    ] = "com.personal.applisthider.HiderModule$" + str(old_number)
+for old_number in range(24, 29):
+    class_renames[
+        "com.personal.applisthider.HiderModule$" + str(old_number - 3)
     ] = "com.personal.applisthider.HiderModule$" + str(old_number)
 # Keep the manually maintained policy internally consistent. This makes an
 # incomplete MOVED/EXPECTED_ADDED update fail closed instead of silently passing.
@@ -322,10 +330,10 @@ if set(baseline) - set(candidate):
 outer = "com.personal.applisthider.HiderModule"
 for class_name in sorted(baseline):
     before, after = baseline[class_name], candidate[class_name]
-    if normalized_class_header(before["header"]) != normalized_class_header(
-            after["header"], apply_class_renames=True):
+    if normalized_class_header(before["header"], class_name=class_name) != normalized_class_header(
+            after["header"], apply_class_renames=True, class_name=class_name):
         fail("class declaration (modifiers/extends/implements) changed in " + class_name)
-    if class_name in {outer + "$11", outer + "$12"}:
+    if class_name in {outer + "$11", outer + "$12", outer + "$23"}:
         before_fields = [field for field in before["fields"] if "this$0" not in field]
         if before_fields != after["fields"]:
             fail("captured-field change in moved anonymous hook " + class_name)
@@ -400,7 +408,7 @@ for class_name in EXPECTED_ADDED:
     if actual_names != expected_names:
         fail(f"unexpected helper methods in {class_name}: {sorted(actual_names)}")
 
-print("PASS: phase 2+3 bytecode semantics preserved.")
+print("PASS: phase 2+3+4 bytecode semantics preserved.")
 print("- Class declarations, fields, method inventories, and all non-constructor methods of the moved anonymous hook were checked.")
 print("- Switch keys/default targets, branch targets, and exception tables are included in instruction comparison.")
 print("- Only approved stateless support helper classes were added; extracted methods match the baseline.")
