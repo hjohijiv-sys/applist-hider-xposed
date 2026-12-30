@@ -186,7 +186,7 @@ def normalized_instructions(method_body, local_slot_delta=0, normalize_extracted
         operand = re.sub(r"#\d+\s*", "", operand)
         for helper in set(MOVED) | ACCESS_RELAXED:
             operand = re.sub(
-                r"(?:com/personal/applisthider/(?:HiderModule|AppHibernationHook|ArgExtractors|ProcessNames|UidResolution|CallerExemptions)\.)?"
+                r"(?:com/personal/applisthider/(?:HiderModule|AppHibernationHook|UsageStatsHook|ArgExtractors|ProcessNames|UidResolution|CallerExemptions)\.)?"
                 + re.escape(helper) + r"(?=:)",
                 "EXTRACTED." + helper,
                 operand,
