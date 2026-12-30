@@ -90,6 +90,8 @@ def method_name(signature):
 
 
 def normalized_signature(signature):
+    for current_name, baseline_name in class_renames.items():
+        signature = signature.replace(current_name, baseline_name)
     if method_name(signature) in ACCESS_RELAXED:
         return signature.replace("private static", "static", 1)
     return signature
