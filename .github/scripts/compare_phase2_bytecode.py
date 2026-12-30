@@ -214,11 +214,20 @@ def normalized_instructions(method_body, local_slot_delta=0, normalize_extracted
                 fail("expected instance receiver before extracted AppHibernation hook call")
             opcode = "invokestatic"
         if (normalize_extracted_hook_constructor and opcode == "invokespecial"
-                and re.search(r'HiderModule\$(?:11|12|23)\."<init>":', operand)
-                and "(Lcom/personal/applisthider/HiderModule;Ljava/util/Set;" in operand):
+                and re.search(r'HiderModule\$(?:11|12|23|24)\."<init>":', operand)
+                and ("(Lcom/personal/applisthider/HiderModule;Ljava/util/Set;" in operand
+                     or "(Lcom/personal/applisthider/HiderModule;ZLjava/util/Set;Ljava/lang/String;ZZ)V" in operand):
             # RevokePermission also captures the reflected Method argument.
-            captured_method = "Ljava/lang/reflect/Method;" in operand
-            captured_loads = [("aload", "2"), ("aload", "17")] if captured_method else [("aload", "2")]
+            if 'HiderModule$24."<init>":' in operand:
+                # Exact EnableSuspendHidden capture order:
+                # boolean isAppEnabled, Set hidden, String name,
+                # boolean isComponentEnabled, boolean isSuspended.
+                # Candidate local slots are shifted by +1 below to match baseline.
+                captured_loads = [("iload", "15"), ("aload", "2"), ("aload", "13"),
+                                  ("iload", "16"), ("iload", "17")]
+            else:
+                captured_method = "Ljava/lang/reflect/Method;" in operand
+                captured_loads = [("aload", "2"), ("aload", "17")] if captured_method else [("aload", "2")]
             if apply_class_renames:
                 if len(normalized) < len(captured_loads) or normalized[-len(captured_loads):] != captured_loads:
                     fail("unexpected extracted anonymous constructor argument sequence")
@@ -291,6 +300,8 @@ class_renames = {
         "com.personal.applisthider.HiderModule$12",
     "com.personal.applisthider.RevokePermissionHook$1":
         "com.personal.applisthider.HiderModule$23",
+    "com.personal.applisthider.EnableSuspendHiddenHook$1":
+        "com.personal.applisthider.HiderModule$24",
 }
 for old_number in range(13, 23):
     class_renames[
@@ -336,7 +347,7 @@ for class_name in sorted(baseline):
     if normalized_class_header(before["header"], class_name=class_name) != normalized_class_header(
             after["header"], apply_class_renames=True, class_name=class_name):
         fail("class declaration (modifiers/extends/implements) changed in " + class_name)
-    if class_name in {outer + "$11", outer + "$12", outer + "$23"}:
+    if class_name in {outer + "$11", outer + "$12", outer + "$23", outer + "$24"}:
         before_fields = [field for field in before["fields"] if "this$0" not in field]
         if before_fields != after["fields"]:
             fail("captured-field change in moved anonymous hook " + class_name)
@@ -348,6 +359,15 @@ for class_name in sorted(baseline):
         ]
         if len(before_constructors) != 1 or len(after_constructors) != 1:
             fail("moved anonymous hook constructor inventory changed: " + class_name)
+        if class_name == outer + "$24":
+            expected_before = before_constructors[0]
+            expected_after = after_constructors[0]
+            outer_parameter = "(com.personal.applisthider.HiderModule, "
+            if outer_parameter not in expected_before:
+                fail("EnableSuspendHidden baseline constructor is missing captured outer parameter")
+            expected_before = expected_before.replace(outer_parameter, "(", 1)
+            if expected_before != expected_after:
+                fail("EnableSuspendHidden captured constructor parameter types/order changed")
         before_methods = {
             normalized_signature(sig): body for sig, body in before["methods"].items()
             if method_name(sig) != constructor_name
