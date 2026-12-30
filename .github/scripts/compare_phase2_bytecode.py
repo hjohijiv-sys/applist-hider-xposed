@@ -4,7 +4,7 @@ import re
 import sys
 from pathlib import Path
 
-INSTANCE_HOOKS = {"hookAppHibernationService", "hookUsageStatsService", "hookRevokePermission"}
+INSTANCE_HOOKS = {"hookAppHibernationService", "hookUsageStatsService", "hookRevokePermission", "hookEnableSuspendHidden"}
 
 MOVED = {
     "firstStringArg": "ArgExtractors",
@@ -29,8 +29,9 @@ MOVED = {
     "hookAppHibernationService": "AppHibernationHook",
     "hookUsageStatsService": "UsageStatsHook",
     "hookRevokePermission": "RevokePermissionHook",
+    "hookEnableSuspendHidden": "EnableSuspendHiddenHook",
 }
-ACCESS_RELAXED = {"getPackageManagerService", "logIsolatedResolveErrorOnce", "getSystemContext", "runAppHibernationFailClosedSelfTestIfRequested", "setEnforcementBlockedResult", "isEnforcementHiddenPackage", "firstHiddenPackageForUid"} | set(MOVED)
+ACCESS_RELAXED = {"getPackageManagerService", "logIsolatedResolveErrorOnce", "getSystemContext", "runAppHibernationFailClosedSelfTestIfRequested", "setEnforcementBlockedResult", "isEnforcementHiddenPackage", "firstHiddenPackageForUid", "maybeInjectFailClosedTest"} | set(MOVED)
 EXPECTED_ADDED = {
     "com.personal.applisthider.ArgExtractors",
     "com.personal.applisthider.ProcessNames",
@@ -39,6 +40,7 @@ EXPECTED_ADDED = {
     "com.personal.applisthider.AppHibernationHook",
     "com.personal.applisthider.UsageStatsHook",
     "com.personal.applisthider.RevokePermissionHook",
+    "com.personal.applisthider.EnableSuspendHiddenHook",
 }
 
 
@@ -94,6 +96,7 @@ ACCESS_RELAXED_FIELDS = {
     "APP_HIBERNATION_FAIL_CLOSED_TEST_MARKER", "appHibernationFailClosedTestRunning",
     "activityManagerService", "systemContext",
     "loggedSystemUiIdentityError", "loggedUidPackageResolveError",
+    "SUSPEND_HIDDEN_PACKAGES_EXTRA",
 }
 
 
@@ -188,7 +191,7 @@ def normalized_instructions(method_body, local_slot_delta=0, normalize_extracted
         operand = re.sub(r"#\d+\s*", "", operand)
         for helper in set(MOVED) | ACCESS_RELAXED:
             operand = re.sub(
-                r"(?:com/personal/applisthider/(?:HiderModule|AppHibernationHook|UsageStatsHook|RevokePermissionHook|ArgExtractors|ProcessNames|UidResolution|CallerExemptions)\.)?"
+                r"(?:com/personal/applisthider/(?:HiderModule|AppHibernationHook|UsageStatsHook|RevokePermissionHook|EnableSuspendHiddenHook|ArgExtractors|ProcessNames|UidResolution|CallerExemptions)\.)?"
                 + re.escape(helper) + r"(?=:)",
                 "EXTRACTED." + helper,
                 operand,
