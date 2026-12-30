@@ -196,7 +196,7 @@ def normalized_instructions(method_body, local_slot_delta=0, normalize_hibernati
         if apply_class_renames:
             operand = replace_class_names_once(operand)
         if opcode == "invokevirtual" and "EXTRACTED.hookAppHibernationService:" in operand:
-            if len(normalized) >= 3 and normalized[-3] == ("aload", "0"):
+            if len(normalized) >= 3 and normalized[-3][:2] == ("aload", "0"):
                 normalized.pop(-3)
             else:
                 fail("expected instance receiver before extracted AppHibernation hook call")
