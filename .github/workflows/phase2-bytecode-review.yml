@@ -1,3 +1,4 @@
+# Trigger note: comment-only commit used to refresh CI after the Actions incident.
 name: Phase 2 bytecode review
 
 on:
