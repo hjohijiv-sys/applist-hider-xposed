@@ -146,8 +146,10 @@ def normalized_instructions(method_body):
             # The extracted hook became static, so its former receiver load
             # (HiderModule.this) is no longer part of the call. Remove only
             # that receiver; keep the argument loads and call position intact.
-            if normalized and normalized[-1] == ("aload_0", ""):
-                normalized.pop()
+            # This method has two explicit arguments; the receiver is the
+            # third stack-load immediately before the invocation.
+            if len(normalized) >= 3 and normalized[-3] == ("aload_0", ""):
+                normalized.pop(-3)
             else:
                 fail("expected instance receiver before extracted AppHibernation hook call")
             opcode = "invokestatic"
