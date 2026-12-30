@@ -19,10 +19,10 @@ jobs:
         with:
           path: candidate
 
-      - name: Checkout phase 1 reference
+      - name: Checkout baseline reference
         uses: actions/checkout@v4
         with:
-          ref: bf02ef3ddbf59510a78302924d1558b185a7226e
+          ref: 7b5ff060eb647f0edc6a007faf8523faa021ca37
           path: phase1
 
       - name: Set up JDK 17
