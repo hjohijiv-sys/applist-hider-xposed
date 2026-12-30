@@ -36,40 +36,51 @@ EXPECTED_ADDED = {
 }
 
 
+CLASS_DECLARATION_RE = re.compile(
+    r"^(?:(?:public|protected|private|abstract|final|static|strictfp)\\s+)*"
+    r"(?:class|interface|enum)\\s+[\\w.$]+(?:\\s+.*)?$"
+)
+
+
 def parse_dump(path):
-    chunks = re.split(r"(?m)^===== (.+?) =====\n", Path(path).read_text())
+    chunks = re.split(r"(?m)^===== (.+?) =====\\n", Path(path).read_text())
     classes = {}
     for index in range(1, len(chunks), 2):
         class_name = chunks[index]
         lines = chunks[index + 1].splitlines()
-        fields, methods = [], {}
+        class_header, fields, methods = None, [], {}
         current, body, in_methods = None, [], False
 
         def save_method():
             if current is not None:
-                methods[current] = "\n".join(body)
+                methods[current] = "\\n".join(body)
 
         for line in lines:
+            stripped = line.strip()
+            if CLASS_DECLARATION_RE.match(stripped):
+                class_header = stripped
+                continue
             is_method = bool(
-                not re.match(r"^\s*\d+:", line)
+                not re.match(r"^\\s*\\d+:", line)
                 and (
-                    re.match(r"^\s{2,}.*\([^;]*\);\s*$", line)
-                    or re.match(r"^\s{2,}static \{\};\s*$", line)
+                    re.match(r"^\\s{2,}.*\\([^;]*\\);\\s*$", line)
+                    or re.match(r"^\\s{2,}static \\{\\};\\s*$", line)
                 )
             )
             if is_method:
                 save_method()
-                current, body, in_methods = line.strip(), [line], True
+                current, body, in_methods = stripped, [line], True
             elif in_methods:
                 body.append(line)
-            elif (line.strip()
-                  and not line.strip().startswith("Compiled from")
-                  and not re.match(r"^(?:public |protected |private |abstract |final )*(?:class|interface|enum) ", line.strip())):
-                fields.append(normalize_field(line.strip()))
+            elif stripped and not stripped.startswith("Compiled from"):
+                fields.append(normalize_field(stripped))
         save_method()
-        classes[class_name] = {"fields": fields, "methods": methods}
+        if class_header is None:
+            fail("missing class/interface declaration for " + class_name)
+        classes[class_name] = {
+            "header": class_header, "fields": fields, "methods": methods
+        }
     return classes
-
 
 ACCESS_RELAXED_FIELDS = {
     "TAG", "PER_USER_RANGE", "SYSTEM_APP_ID", "ISOLATED_APP_ID_MIN",
@@ -112,35 +123,54 @@ def normalized_signature(signature, apply_class_renames=False):
 
 
 def normalized_instructions(method_body, local_slot_delta=0, normalize_hibernation_constructor=False, apply_class_renames=False):
-    raw, offsets = [], []
-    exception_rows = []
+    raw, offsets, exception_rows = [], [], []
     in_exception_table = False
+    active_switch = None
 
     for line in method_body.splitlines():
         if "Exception table:" in line:
             in_exception_table = True
             continue
-        match = re.match(r"^\s*(\d+):\s+([a-z][a-z0-9_]*)\s*(.*?)\s*$", line)
+        match = re.match(r"^\\s*(\\d+):\\s+([a-z][a-z0-9_]*)\\s*(.*?)\\s*$", line)
         if match:
+            if active_switch is not None:
+                fail("unterminated switch table in bytecode dump")
             in_exception_table = False
             offsets.append(int(match.group(1)))
-            raw.append([match.group(2), match.group(3)])
+            opcode, operand = match.group(2), match.group(3)
+            entry = [opcode, operand, []]
+            raw.append(entry)
+            if opcode in {"tableswitch", "lookupswitch"}:
+                active_switch = entry
             continue
+
+        if active_switch is not None:
+            stripped = line.strip()
+            if stripped == "}":
+                active_switch = None
+                continue
+            case = re.fullmatch(r"(default|-?\\d+):\\s*(-?\\d+)", stripped)
+            if case:
+                active_switch[2].append((case.group(1), int(case.group(2))))
+            elif stripped and not stripped.startswith("//"):
+                fail("unrecognized switch-table line: " + stripped)
+            continue
+
         if in_exception_table:
-            row = re.match(r"^\s*(\d+)\s+(\d+)\s+(\d+)\s+(.*)$", line)
+            row = re.match(r"^\\s*(\\d+)\\s+(\\d+)\\s+(\\d+)\\s+(.*)$", line)
             if row:
                 exception_rows.append((int(row.group(1)), int(row.group(2)), int(row.group(3)), row.group(4).strip()))
 
+    if active_switch is not None:
+        fail("unterminated switch table in bytecode dump")
+
     normalized_offset_to_index = {}
     normalized = []
-    for offset, (opcode, operand) in zip(offsets, raw):
+    for offset, (opcode, operand, switch_cases) in zip(offsets, raw):
         normalized_offset_to_index[offset] = len(normalized)
         if opcode == "ldc_w":
             opcode = "ldc"
-        # javac selects compact local-variable opcodes (aload_0..aload_3)
-        # differently after removing the instance receiver. Canonicalize
-        # compact and indexed forms before comparing their slot identities.
-        compact = re.fullmatch(r"(aload|astore|iload|istore|lload|lstore|fload|fstore|dload|dstore)_(\d+)", opcode)
+        compact = re.fullmatch(r"(aload|astore|iload|istore|lload|lstore|fload|fstore|dload|dstore)_(\\d+)", opcode)
         if compact:
             opcode, operand = compact.group(1), compact.group(2)
         if opcode in {"aload", "astore", "iload", "istore", "lload", "lstore", "fload", "fstore", "dload", "dstore", "ret"} and operand.isdigit():
@@ -149,28 +179,23 @@ def normalized_instructions(method_body, local_slot_delta=0, normalize_hibernati
             parts = operand.split(",")
             if len(parts) == 2 and parts[0].strip().isdigit():
                 operand = str(int(parts[0].strip()) + local_slot_delta) + "," + parts[1].strip()
-        operand = re.sub(r"#\d+\s*", "", operand)
+        operand = re.sub(r"#\\d+\\s*", "", operand)
         for helper in set(MOVED) | ACCESS_RELAXED:
             operand = re.sub(
-                r"(?:com/personal/applisthider/(?:HiderModule|AppHibernationHook|ArgExtractors|ProcessNames|UidResolution|CallerExemptions)\.)?"
+                r"(?:com/personal/applisthider/(?:HiderModule|AppHibernationHook|ArgExtractors|ProcessNames|UidResolution|CallerExemptions)\\.)?"
                 + re.escape(helper) + r"(?=:)",
                 "EXTRACTED." + helper,
                 operand,
             )
         for field in ACCESS_RELAXED_FIELDS:
             operand = re.sub(
-                r"com/personal/applisthider/HiderModule\." + re.escape(field) + r"(?=:)",
+                r"com/personal/applisthider/HiderModule\\." + re.escape(field) + r"(?=:)",
                 field,
                 operand,
             )
         if apply_class_renames:
             operand = replace_class_names_once(operand)
         if opcode == "invokevirtual" and "EXTRACTED.hookAppHibernationService:" in operand:
-            # The extracted hook became static, so its former receiver load
-            # (HiderModule.this) is no longer part of the call. Remove only
-            # that receiver; keep the argument loads and call position intact.
-            # This method has two explicit arguments; the receiver is the
-            # third stack-load immediately before the invocation.
             if len(normalized) >= 3 and normalized[-3] == ("aload", "0"):
                 normalized.pop(-3)
             else:
@@ -179,10 +204,6 @@ def normalized_instructions(method_body, local_slot_delta=0, normalize_hibernati
         if (normalize_hibernation_constructor and opcode == "invokespecial"
                 and 'HiderModule$12."<init>":' in operand
                 and "(Lcom/personal/applisthider/HiderModule;Ljava/util/Set;)V" in operand):
-            # The original anonymous class captured HiderModule.this as its
-            # synthetic first constructor argument. After extraction it is a
-            # top-level nested class and captures only the Set argument.
-            # Remove precisely that synthetic outer-instance load/parameter.
             if len(normalized) < 2 or normalized[-2] != ("aload", "0") or normalized[-1] != ("aload", "2"):
                 fail("unexpected captured-outer constructor argument sequence")
             normalized.pop(-2)
@@ -190,18 +211,38 @@ def normalized_instructions(method_body, local_slot_delta=0, normalize_hibernati
                 "(Lcom/personal/applisthider/HiderModule;Ljava/util/Set;)V",
                 "(Ljava/util/Set;)V",
             )
+
+        if opcode in {"tableswitch", "lookupswitch"}:
+            if not switch_cases or not any(key == "default" for key, _ in switch_cases):
+                fail("incomplete switch table at bytecode offset " + str(offset))
+            mapped_cases = []
+            for key, target in switch_cases:
+                if target not in {item[0] for item in zip(offsets, raw)}:
+                    # The full offset map is completed below; defer target resolution.
+                    pass
+                mapped_cases.append((key, target))
+            operand = "SWITCH[" + ",".join(
+                key + "->@" + str(target) for key, target in mapped_cases
+            ) + "]"
         normalized.append((opcode, operand.strip()))
 
-    # Resolve branches and exception ranges against normalized instruction
-    # positions. This accounts for the one synthetic outer-instance load
-    # removed when comparing the extracted anonymous-class constructor call.
     normalized_with_branches = []
-    for opcode, operand in normalized:
-        if opcode.startswith(("if", "goto", "goto_w", "jsr", "jsr_w")):
-            target = re.search(r"(-?\d+)$", operand)
+    for index, (opcode, operand) in enumerate(normalized):
+        if opcode in {"tableswitch", "lookupswitch"}:
+            raw_cases = raw[index][2]
+            mapped = []
+            for key, target in raw_cases:
+                if target not in normalized_offset_to_index:
+                    fail("switch target does not point to an instruction: " + str(target))
+                mapped.append(key + "->I" + str(normalized_offset_to_index[target]))
+            operand = "SWITCH[" + ",".join(mapped) + "]"
+        elif opcode.startswith(("if", "goto", "goto_w", "jsr", "jsr_w")):
+            target = re.search(r"(-?\\d+)$", operand)
             if target:
                 value = int(target.group(1))
-                operand = operand[:target.start(1)] + "I" + str(normalized_offset_to_index.get(value, "?"))
+                if value not in normalized_offset_to_index:
+                    fail("branch target does not point to an instruction: " + str(value))
+                operand = operand[:target.start(1)] + "I" + str(normalized_offset_to_index[value])
         normalized_with_branches.append((opcode, operand))
 
     normalized_exceptions = [
@@ -211,6 +252,11 @@ def normalized_instructions(method_body, local_slot_delta=0, normalize_hibernati
     ]
     return normalized_with_branches, normalized_exceptions
 
+
+def normalized_class_header(header, apply_class_renames=False):
+    if header is None:
+        fail("missing class declaration")
+    return replace_class_names_once(header) if apply_class_renames else header
 
 def fail(message):
     print("FAIL:", message, file=sys.stderr)
@@ -230,6 +276,18 @@ for old_number in range(13, 29):
     class_renames[
         "com.personal.applisthider.HiderModule$" + str(old_number - 1)
     ] = "com.personal.applisthider.HiderModule$" + str(old_number)
+# Keep the manually maintained policy internally consistent. This makes an
+# incomplete MOVED/EXPECTED_ADDED update fail closed instead of silently passing.
+expected_helper_classes = {
+    "com.personal.applisthider." + owner for owner in MOVED.values()
+}
+if EXPECTED_ADDED != expected_helper_classes:
+    fail("EXPECTED_ADDED does not match the helper owners declared in MOVED")
+if not set(MOVED).issubset(ACCESS_RELAXED):
+    fail("ACCESS_RELAXED must include every method declared in MOVED")
+if len(set(MOVED.values())) != len(EXPECTED_ADDED):
+    fail("MOVED contains an unexpected helper-owner mapping")
+
 # Apply the mapping simultaneously: targets such as HiderModule$12 are
 # also source names whose candidate classes must first move to HiderModule$13.
 renamed_classes = {
@@ -251,23 +309,36 @@ if set(baseline) - set(candidate):
 outer = "com.personal.applisthider.HiderModule"
 for class_name in sorted(baseline):
     before, after = baseline[class_name], candidate[class_name]
+    if normalized_class_header(before["header"]) != normalized_class_header(
+            after["header"], apply_class_renames=True):
+        fail("class declaration (modifiers/extends/implements) changed in " + class_name)
     if class_name == outer + "$12":
         before_fields = [field for field in before["fields"] if "this$0" not in field]
         if before_fields != after["fields"]:
             fail("captured-field change in moved AppHibernation anonymous hook")
+        constructor_name = class_name.rsplit(".", 1)[1]
+        before_constructors = [sig for sig in before["methods"] if method_name(sig) == constructor_name]
+        after_constructors = [
+            sig for sig in after["methods"]
+            if method_name(normalized_signature(sig, apply_class_renames=True)) == constructor_name
+        ]
+        if len(before_constructors) != 1 or len(after_constructors) != 1:
+            fail("moved AppHibernation anonymous hook constructor inventory changed")
         before_methods = {
             normalized_signature(sig): body for sig, body in before["methods"].items()
-            if method_name(sig) == "beforeHookedMethod"
+            if method_name(sig) != constructor_name
         }
         after_methods = {
-            normalized_signature(sig, apply_class_renames=True): body for sig, body in after["methods"].items()
-            if method_name(sig) == "beforeHookedMethod"
+            normalized_signature(sig, apply_class_renames=True): body
+            for sig, body in after["methods"].items()
+            if method_name(normalized_signature(sig, apply_class_renames=True)) != constructor_name
         }
         if set(before_methods) != set(after_methods):
             fail("moved AppHibernation anonymous hook method inventory changed")
         for signature in before_methods:
-            if normalized_instructions(before_methods[signature]) != normalized_instructions(after_methods[signature], apply_class_renames=True):
-                fail("AppHibernation anonymous hook body changed")
+            if normalized_instructions(before_methods[signature]) != normalized_instructions(
+                    after_methods[signature], apply_class_renames=True):
+                fail("moved AppHibernation anonymous hook method body changed: " + signature)
         continue
     if before["fields"] != after["fields"]:
         fail(f"field/class declaration change in {class_name}")
@@ -277,6 +348,8 @@ for class_name in sorted(baseline):
     if class_name in EXPECTED_ADDED:
         if before_methods:
             fail(f"new class unexpectedly existed in baseline: {class_name}")
+        if after["header"] is None:
+            fail(f"new helper class declaration missing: {class_name}")
         continue
 
     expected_signatures = {
@@ -315,6 +388,7 @@ for class_name in EXPECTED_ADDED:
         fail(f"unexpected helper methods in {class_name}: {sorted(actual_names)}")
 
 print("PASS: phase 2+3 bytecode semantics preserved.")
-print("- Existing classes and fields unchanged; only approved stateless support helper classes added.")
-print("- All phase 2 and phase 3 extracted method bodies and exception tables match the baseline.")
-print("- All remaining method instruction sequences and exception tables match after constant-pool/offset normalization and approved helper-owner changes.")
+print("- Class declarations, fields, method inventories, and all non-constructor methods of the moved anonymous hook were checked.")
+print("- Switch keys/default targets, branch targets, and exception tables are included in instruction comparison.")
+print("- Only approved stateless support helper classes were added; extracted methods match the baseline.")
+print("- Manual extraction allowlists passed consistency checks.")
