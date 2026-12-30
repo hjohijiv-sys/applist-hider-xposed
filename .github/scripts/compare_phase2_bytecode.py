@@ -204,9 +204,20 @@ def normalized_instructions(method_body, local_slot_delta=0, normalize_hibernati
         if (normalize_hibernation_constructor and opcode == "invokespecial"
                 and 'HiderModule$12."<init>":' in operand
                 and "(Lcom/personal/applisthider/HiderModule;Ljava/util/Set;)V" in operand):
-            if len(normalized) < 2 or normalized[-2] != ("aload", "0") or normalized[-1] != ("aload", "2"):
-                fail("unexpected captured-outer constructor argument sequence")
-            normalized.pop(-2)
+            if apply_class_renames:
+                # The extracted anonymous class no longer captures HiderModule.
+                # Its constructor receives only the Set argument (slot 2 after
+                # the enclosing hook method's local-slot normalization).
+                if not normalized or normalized[-1][:2] != ("aload", "2"):
+                    fail("unexpected extracted anonymous constructor argument sequence")
+            else:
+                # Baseline constructor call passes both the enclosing instance
+                # and the captured Set; remove only the enclosing-instance load.
+                if (len(normalized) < 2
+                        or normalized[-2][:2] != ("aload", "0")
+                        or normalized[-1][:2] != ("aload", "2")):
+                    fail("unexpected baseline captured-outer constructor argument sequence")
+                normalized.pop(-2)
             operand = operand.replace(
                 "(Lcom/personal/applisthider/HiderModule;Ljava/util/Set;)V",
                 "(Ljava/util/Set;)V",
