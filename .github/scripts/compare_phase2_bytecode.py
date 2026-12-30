@@ -100,7 +100,7 @@ def normalized_signature(signature):
     return signature
 
 
-def normalized_instructions(method_body):
+def normalized_instructions(method_body, local_slot_delta=0):
     raw, offsets = [], []
     exception_rows = []
     in_exception_table = False
@@ -125,6 +125,18 @@ def normalized_instructions(method_body):
     for opcode, operand in raw:
         if opcode == "ldc_w":
             opcode = "ldc"
+        # javac selects compact local-variable opcodes (aload_0..aload_3)
+        # differently after removing the instance receiver. Canonicalize
+        # compact and indexed forms before comparing their slot identities.
+        compact = re.fullmatch(r"(aload|astore|iload|istore|lload|lstore|fload|fstore|dload|dstore)_(\\d+)", opcode)
+        if compact:
+            opcode, operand = compact.group(1), compact.group(2)
+        if opcode in {"aload", "astore", "iload", "istore", "lload", "lstore", "fload", "fstore", "dload", "dstore", "ret"} and operand.isdigit():
+            operand = str(int(operand) + local_slot_delta)
+        elif opcode == "iinc":
+            parts = operand.split(",")
+            if len(parts) == 2 and parts[0].strip().isdigit():
+                operand = str(int(parts[0].strip()) + local_slot_delta) + "," + parts[1].strip()
         operand = re.sub(r"#\d+\s*", "", operand)
         for helper in set(MOVED) | ACCESS_RELAXED:
             operand = re.sub(
@@ -254,7 +266,9 @@ for helper, owner in MOVED.items():
     new_matches = [body for sig, body in candidate[new_class]["methods"].items() if method_name(sig) == helper]
     if len(old_matches) != 1 or len(new_matches) != 1:
         fail(f"expected exactly one moved method {helper}")
-    if normalized_instructions(old_matches[0]) != normalized_instructions(new_matches[0]):
+    # The extracted hook is now static: its former implicit "this" slot
+    # disappeared, shifting every explicit local variable down by one.
+    if normalized_instructions(old_matches[0]) != normalized_instructions(new_matches[0], local_slot_delta=1):
         fail(f"moved method body changed: {helper}")
 
 for class_name in EXPECTED_ADDED:
