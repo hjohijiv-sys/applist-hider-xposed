@@ -110,7 +110,7 @@ def normalized_signature(signature):
     return signature
 
 
-def normalized_instructions(method_body, local_slot_delta=0, normalize_hibernation_constructor=False):
+def normalized_instructions(method_body, local_slot_delta=0, normalize_hibernation_constructor=False, apply_class_renames=False):
     raw, offsets = [], []
     exception_rows = []
     in_exception_table = False
@@ -162,7 +162,8 @@ def normalized_instructions(method_body, local_slot_delta=0, normalize_hibernati
                 field,
                 operand,
             )
-        operand = replace_class_names_once(operand)
+        if apply_class_renames:
+            operand = replace_class_names_once(operand)
         if opcode == "invokevirtual" and "EXTRACTED.hookAppHibernationService:" in operand:
             # The extracted hook became static, so its former receiver load
             # (HiderModule.this) is no longer part of the call. Remove only
@@ -264,7 +265,7 @@ for class_name in sorted(baseline):
         if set(before_methods) != set(after_methods):
             fail("moved AppHibernation anonymous hook method inventory changed")
         for signature in before_methods:
-            if normalized_instructions(before_methods[signature]) != normalized_instructions(after_methods[signature]):
+            if normalized_instructions(before_methods[signature]) != normalized_instructions(after_methods[signature], apply_class_renames=True):
                 fail("AppHibernation anonymous hook body changed")
         continue
     if before["fields"] != after["fields"]:
@@ -287,7 +288,7 @@ for class_name in sorted(baseline):
              f"extra={sorted(set(after_methods)-expected_signatures)}")
 
     for signature in expected_signatures:
-        if normalized_instructions(before_methods[signature]) != normalized_instructions(after_methods[signature]):
+        if normalized_instructions(before_methods[signature]) != normalized_instructions(after_methods[signature], apply_class_renames=True):
             fail(f"instruction/exception-table change in {class_name}: {signature}")
 
 for helper, owner in MOVED.items():
@@ -300,7 +301,7 @@ for helper, owner in MOVED.items():
     # The phase 2/3 support helpers were already static, so their local slots
     # must remain unchanged after extraction.
     local_slot_delta = 1 if helper == "hookAppHibernationService" else 0
-    if normalized_instructions(old_matches[0], normalize_hibernation_constructor=(helper == "hookAppHibernationService")) != normalized_instructions(new_matches[0], local_slot_delta=local_slot_delta, normalize_hibernation_constructor=(helper == "hookAppHibernationService")):
+    if normalized_instructions(old_matches[0], normalize_hibernation_constructor=(helper == "hookAppHibernationService")) != normalized_instructions(new_matches[0], local_slot_delta=local_slot_delta, normalize_hibernation_constructor=(helper == "hookAppHibernationService"), apply_class_renames=True):
         fail(f"moved method body changed: {helper}")
 
 for class_name in EXPECTED_ADDED:
