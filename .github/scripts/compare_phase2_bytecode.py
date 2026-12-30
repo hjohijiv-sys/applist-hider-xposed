@@ -103,8 +103,9 @@ def replace_class_names_once(value):
     return pattern.sub(lambda match: replacements[match.group(0)], value)
 
 
-def normalized_signature(signature):
-    signature = replace_class_names_once(signature)
+def normalized_signature(signature, apply_class_renames=False):
+    if apply_class_renames:
+        signature = replace_class_names_once(signature)
     if method_name(signature) in ACCESS_RELAXED:
         return signature.replace("private static", "static", 1)
     return signature
@@ -259,7 +260,7 @@ for class_name in sorted(baseline):
             if method_name(sig) == "beforeHookedMethod"
         }
         after_methods = {
-            normalized_signature(sig): body for sig, body in after["methods"].items()
+            normalized_signature(sig, apply_class_renames=True): body for sig, body in after["methods"].items()
             if method_name(sig) == "beforeHookedMethod"
         }
         if set(before_methods) != set(after_methods):
@@ -271,7 +272,7 @@ for class_name in sorted(baseline):
     if before["fields"] != after["fields"]:
         fail(f"field/class declaration change in {class_name}")
     before_methods = {normalized_signature(sig): body for sig, body in before["methods"].items()}
-    after_methods = {normalized_signature(sig): body for sig, body in after["methods"].items()}
+    after_methods = {normalized_signature(sig, apply_class_renames=True): body for sig, body in after["methods"].items()}
 
     if class_name in EXPECTED_ADDED:
         if before_methods:
