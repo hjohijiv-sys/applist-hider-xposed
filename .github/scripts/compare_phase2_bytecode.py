@@ -216,7 +216,7 @@ def normalized_instructions(method_body, local_slot_delta=0, normalize_extracted
         if (normalize_extracted_hook_constructor and opcode == "invokespecial"
                 and re.search(r'HiderModule\$(?:11|12|23|24)\."<init>":', operand)
                 and ("(Lcom/personal/applisthider/HiderModule;Ljava/util/Set;" in operand
-                     or "(Lcom/personal/applisthider/HiderModule;ZLjava/util/Set;Ljava/lang/String;ZZ)V" in operand):
+                     or "(Lcom/personal/applisthider/HiderModule;ZLjava/util/Set;Ljava/lang/String;ZZ)V" in operand)):
             # RevokePermission also captures the reflected Method argument.
             if 'HiderModule$24."<init>":' in operand:
                 # Exact EnableSuspendHidden capture order:
