@@ -171,11 +171,18 @@ for old_number in range(13, 29):
     class_renames[
         "com.personal.applisthider.HiderModule$" + str(old_number - 1)
     ] = "com.personal.applisthider.HiderModule$" + str(old_number)
-for current_name, baseline_name in class_renames.items():
-    if current_name in candidate:
-        if baseline_name in candidate:
-            fail("synthetic class rename collision: " + current_name)
-        candidate[baseline_name] = candidate.pop(current_name)
+# Apply the mapping simultaneously: targets such as HiderModule$12 are
+# also source names whose candidate classes must first move to HiderModule$13.
+renamed_classes = {
+    current_name: candidate.pop(current_name)
+    for current_name in class_renames
+    if current_name in candidate
+}
+for current_name, class_data in renamed_classes.items():
+    baseline_name = class_renames[current_name]
+    if baseline_name in candidate:
+        fail("synthetic class rename collision: " + current_name)
+    candidate[baseline_name] = class_data
 
 if set(candidate) - set(baseline) != EXPECTED_ADDED:
     fail(f"unexpected added classes: {sorted(set(candidate) - set(baseline))}")
@@ -208,7 +215,7 @@ for class_name in sorted(baseline):
     before_methods = {normalized_signature(sig): body for sig, body in before["methods"].items()}
     after_methods = {normalized_signature(sig): body for sig, body in after["methods"].items()}
 
-    if class_name in EXPECTED_ADDED | EXPECTED_SYNTHETIC_ADDED:
+    if class_name in EXPECTED_ADDED:
         if before_methods:
             fail(f"new class unexpectedly existed in baseline: {class_name}")
         continue
