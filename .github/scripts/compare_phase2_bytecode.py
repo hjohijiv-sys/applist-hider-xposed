@@ -138,6 +138,9 @@ def normalized_instructions(method_body):
             if target:
                 value = int(target.group(1))
                 operand = operand[:target.start(1)] + "I" + str(offset_to_index.get(value, "?"))
+        for current_name, baseline_name in class_renames.items():
+            operand = operand.replace(current_name, baseline_name)
+            operand = operand.replace(current_name.replace(".", "/"), baseline_name.replace(".", "/"))
         if opcode == "invokevirtual" and "EXTRACTED.hookAppHibernationService:" in operand:
             opcode = "invokestatic"
         normalized.append((opcode, operand.strip()))
