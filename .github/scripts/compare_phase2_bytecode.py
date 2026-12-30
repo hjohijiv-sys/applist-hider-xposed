@@ -120,9 +120,10 @@ def normalized_instructions(method_body, local_slot_delta=0, normalize_hibernati
             if row:
                 exception_rows.append((int(row.group(1)), int(row.group(2)), int(row.group(3)), row.group(4).strip()))
 
-    offset_to_index = {offset: index for index, offset in enumerate(offsets)}
+    normalized_offset_to_index = {}
     normalized = []
-    for opcode, operand in raw:
+    for offset, (opcode, operand) in zip(offsets, raw):
+        normalized_offset_to_index[offset] = len(normalized)
         if opcode == "ldc_w":
             opcode = "ldc"
         # javac selects compact local-variable opcodes (aload_0..aload_3)
@@ -151,11 +152,6 @@ def normalized_instructions(method_body, local_slot_delta=0, normalize_hibernati
                 field,
                 operand,
             )
-        if opcode.startswith(("if", "goto", "goto_w", "jsr", "jsr_w")):
-            target = re.search(r"(-?\d+)$", operand)
-            if target:
-                value = int(target.group(1))
-                operand = operand[:target.start(1)] + "I" + str(offset_to_index.get(value, "?"))
         for current_name, baseline_name in class_renames.items():
             operand = operand.replace(current_name, baseline_name)
             operand = operand.replace(current_name.replace(".", "/"), baseline_name.replace(".", "/"))
@@ -186,12 +182,24 @@ def normalized_instructions(method_body, local_slot_delta=0, normalize_hibernati
             )
         normalized.append((opcode, operand.strip()))
 
+    # Resolve branches and exception ranges against normalized instruction
+    # positions. This accounts for the one synthetic outer-instance load
+    # removed when comparing the extracted anonymous-class constructor call.
+    normalized_with_branches = []
+    for opcode, operand in normalized:
+        if opcode.startswith(("if", "goto", "goto_w", "jsr", "jsr_w")):
+            target = re.search(r"(-?\d+)$", operand)
+            if target:
+                value = int(target.group(1))
+                operand = operand[:target.start(1)] + "I" + str(normalized_offset_to_index.get(value, "?"))
+        normalized_with_branches.append((opcode, operand))
+
     normalized_exceptions = [
-        (offset_to_index.get(start, "?"), offset_to_index.get(end, "?"),
-         offset_to_index.get(target, "?"), kind)
+        (normalized_offset_to_index.get(start, "?"), normalized_offset_to_index.get(end, "?"),
+         normalized_offset_to_index.get(target, "?"), kind)
         for start, end, target, kind in exception_rows
     ]
-    return normalized, normalized_exceptions
+    return normalized_with_branches, normalized_exceptions
 
 
 def fail(message):
