@@ -71,6 +71,7 @@ def parse_dump(path):
 ACCESS_RELAXED_FIELDS = {
     "TAG", "PER_USER_RANGE", "SYSTEM_APP_ID", "ISOLATED_APP_ID_MIN",
     "ISOLATED_APP_ID_MAX", "SETTINGS_PACKAGE", "SYSTEMUI_PACKAGE",
+    "APP_HIBERNATION_FAIL_CLOSED_TEST_MARKER", "appHibernationFailClosedTestRunning",
     "activityManagerService", "systemContext",
     "loggedSystemUiIdentityError", "loggedUidPackageResolveError",
 }
