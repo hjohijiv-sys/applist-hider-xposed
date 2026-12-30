@@ -37,13 +37,13 @@ EXPECTED_ADDED = {
 
 
 CLASS_DECLARATION_RE = re.compile(
-    r"^(?:(?:public|protected|private|abstract|final|static|strictfp)\\s+)*"
-    r"(?:class|interface|enum)\\s+[\\w.$]+(?:\\s+.*)?$"
+    r"^(?:(?:public|protected|private|abstract|final|static|strictfp)\s+)*"
+    r"(?:class|interface|enum)\s+[\w.$]+(?:\s+.*)?$"
 )
 
 
 def parse_dump(path):
-    chunks = re.split(r"(?m)^===== (.+?) =====\\n", Path(path).read_text())
+    chunks = re.split(r"(?m)^===== (.+?) =====\n", Path(path).read_text())
     classes = {}
     for index in range(1, len(chunks), 2):
         class_name = chunks[index]
@@ -53,7 +53,7 @@ def parse_dump(path):
 
         def save_method():
             if current is not None:
-                methods[current] = "\\n".join(body)
+                methods[current] = "\n".join(body)
 
         for line in lines:
             stripped = line.strip()
@@ -61,10 +61,10 @@ def parse_dump(path):
                 class_header = stripped
                 continue
             is_method = bool(
-                not re.match(r"^\\s*\\d+:", line)
+                not re.match(r"^\s*\d+:", line)
                 and (
-                    re.match(r"^\\s{2,}.*\\([^;]*\\);\\s*$", line)
-                    or re.match(r"^\\s{2,}static \\{\\};\\s*$", line)
+                    re.match(r"^\s{2,}.*\([^;]*\);\s*$", line)
+                    or re.match(r"^\s{2,}static \{\};\s*$", line)
                 )
             )
             if is_method:
@@ -131,7 +131,7 @@ def normalized_instructions(method_body, local_slot_delta=0, normalize_hibernati
         if "Exception table:" in line:
             in_exception_table = True
             continue
-        match = re.match(r"^\\s*(\\d+):\\s+([a-z][a-z0-9_]*)\\s*(.*?)\\s*$", line)
+        match = re.match(r"^\s*(\d+):\s+([a-z][a-z0-9_]*)\s*(.*?)\s*$", line)
         if match:
             if active_switch is not None:
                 fail("unterminated switch table in bytecode dump")
@@ -149,7 +149,7 @@ def normalized_instructions(method_body, local_slot_delta=0, normalize_hibernati
             if stripped == "}":
                 active_switch = None
                 continue
-            case = re.fullmatch(r"(default|-?\\d+):\\s*(-?\\d+)", stripped)
+            case = re.fullmatch(r"(default|-?\d+):\s*(-?\d+)", stripped)
             if case:
                 active_switch[2].append((case.group(1), int(case.group(2))))
             elif stripped and not stripped.startswith("//"):
@@ -157,7 +157,7 @@ def normalized_instructions(method_body, local_slot_delta=0, normalize_hibernati
             continue
 
         if in_exception_table:
-            row = re.match(r"^\\s*(\\d+)\\s+(\\d+)\\s+(\\d+)\\s+(.*)$", line)
+            row = re.match(r"^\s*(\d+)\s+(\d+)\s+(\d+)\s+(.*)$", line)
             if row:
                 exception_rows.append((int(row.group(1)), int(row.group(2)), int(row.group(3)), row.group(4).strip()))
 
@@ -170,7 +170,7 @@ def normalized_instructions(method_body, local_slot_delta=0, normalize_hibernati
         normalized_offset_to_index[offset] = len(normalized)
         if opcode == "ldc_w":
             opcode = "ldc"
-        compact = re.fullmatch(r"(aload|astore|iload|istore|lload|lstore|fload|fstore|dload|dstore)_(\\d+)", opcode)
+        compact = re.fullmatch(r"(aload|astore|iload|istore|lload|lstore|fload|fstore|dload|dstore)_(\d+)", opcode)
         if compact:
             opcode, operand = compact.group(1), compact.group(2)
         if opcode in {"aload", "astore", "iload", "istore", "lload", "lstore", "fload", "fstore", "dload", "dstore", "ret"} and operand.isdigit():
@@ -179,17 +179,17 @@ def normalized_instructions(method_body, local_slot_delta=0, normalize_hibernati
             parts = operand.split(",")
             if len(parts) == 2 and parts[0].strip().isdigit():
                 operand = str(int(parts[0].strip()) + local_slot_delta) + "," + parts[1].strip()
-        operand = re.sub(r"#\\d+\\s*", "", operand)
+        operand = re.sub(r"#\d+\s*", "", operand)
         for helper in set(MOVED) | ACCESS_RELAXED:
             operand = re.sub(
-                r"(?:com/personal/applisthider/(?:HiderModule|AppHibernationHook|ArgExtractors|ProcessNames|UidResolution|CallerExemptions)\\.)?"
+                r"(?:com/personal/applisthider/(?:HiderModule|AppHibernationHook|ArgExtractors|ProcessNames|UidResolution|CallerExemptions)\.)?"
                 + re.escape(helper) + r"(?=:)",
                 "EXTRACTED." + helper,
                 operand,
             )
         for field in ACCESS_RELAXED_FIELDS:
             operand = re.sub(
-                r"com/personal/applisthider/HiderModule\\." + re.escape(field) + r"(?=:)",
+                r"com/personal/applisthider/HiderModule\." + re.escape(field) + r"(?=:)",
                 field,
                 operand,
             )
@@ -216,20 +216,12 @@ def normalized_instructions(method_body, local_slot_delta=0, normalize_hibernati
             if not switch_cases or not any(key == "default" for key, _ in switch_cases):
                 fail("incomplete switch table at bytecode offset " + str(offset))
             mapped_cases = []
-            for key, target in switch_cases:
-                if target not in {item[0] for item in zip(offsets, raw)}:
-                    # The full offset map is completed below; defer target resolution.
-                    pass
-                mapped_cases.append((key, target))
-            operand = "SWITCH[" + ",".join(
-                key + "->@" + str(target) for key, target in mapped_cases
-            ) + "]"
-        normalized.append((opcode, operand.strip()))
+            operand = "SWITCH_PENDING"
+        normalized.append((opcode, operand.strip(), switch_cases))
 
     normalized_with_branches = []
-    for index, (opcode, operand) in enumerate(normalized):
+    for opcode, operand, raw_cases in normalized:
         if opcode in {"tableswitch", "lookupswitch"}:
-            raw_cases = raw[index][2]
             mapped = []
             for key, target in raw_cases:
                 if target not in normalized_offset_to_index:
@@ -237,7 +229,7 @@ def normalized_instructions(method_body, local_slot_delta=0, normalize_hibernati
                 mapped.append(key + "->I" + str(normalized_offset_to_index[target]))
             operand = "SWITCH[" + ",".join(mapped) + "]"
         elif opcode.startswith(("if", "goto", "goto_w", "jsr", "jsr_w")):
-            target = re.search(r"(-?\\d+)$", operand)
+            target = re.search(r"(-?\d+)$", operand)
             if target:
                 value = int(target.group(1))
                 if value not in normalized_offset_to_index:
