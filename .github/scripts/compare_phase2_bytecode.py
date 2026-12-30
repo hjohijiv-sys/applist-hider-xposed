@@ -4,6 +4,8 @@ import re
 import sys
 from pathlib import Path
 
+INSTANCE_HOOKS = {"hookAppHibernationService", "hookUsageStatsService"}
+
 MOVED = {
     "firstStringArg": "ArgExtractors",
     "firstIntArg": "ArgExtractors",
@@ -25,6 +27,7 @@ MOVED = {
     "isExclusiveSharedUidProcess": "CallerExemptions",
     "getActivityManagerService": "CallerExemptions",
     "hookAppHibernationService": "AppHibernationHook",
+    "hookUsageStatsService": "UsageStatsHook",
 }
 ACCESS_RELAXED = {"getPackageManagerService", "logIsolatedResolveErrorOnce", "getSystemContext", "runAppHibernationFailClosedSelfTestIfRequested"} | set(MOVED)
 EXPECTED_ADDED = {
@@ -33,6 +36,7 @@ EXPECTED_ADDED = {
     "com.personal.applisthider.UidResolution",
     "com.personal.applisthider.CallerExemptions",
     "com.personal.applisthider.AppHibernationHook",
+    "com.personal.applisthider.UsageStatsHook",
 }
 
 
@@ -195,7 +199,10 @@ def normalized_instructions(method_body, local_slot_delta=0, normalize_hibernati
             )
         if apply_class_renames:
             operand = replace_class_names_once(operand)
-        if opcode == "invokevirtual" and "EXTRACTED.hookAppHibernationService:" in operand:
+        if opcode == "invokevirtual" and any(
+                "EXTRACTED." + helper + ":" in operand
+                for helper in INSTANCE_HOOKS
+        ):
             if len(normalized) >= 3 and normalized[-3][:2] == ("aload", "0"):
                 normalized.pop(-3)
             else:
@@ -377,7 +384,7 @@ for helper, owner in MOVED.items():
     # Only AppHibernationHook changed from an instance method to static.
     # The phase 2/3 support helpers were already static, so their local slots
     # must remain unchanged after extraction.
-    local_slot_delta = 1 if helper == "hookAppHibernationService" else 0
+    local_slot_delta = 1 if helper in INSTANCE_HOOKS else 0
     if normalized_instructions(old_matches[0], normalize_hibernation_constructor=(helper == "hookAppHibernationService")) != normalized_instructions(new_matches[0], local_slot_delta=local_slot_delta, normalize_hibernation_constructor=(helper == "hookAppHibernationService"), apply_class_renames=True):
         fail(f"moved method body changed: {helper}")
 
