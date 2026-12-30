@@ -126,7 +126,7 @@ def normalized_signature(signature, apply_class_renames=False):
     return signature
 
 
-def normalized_instructions(method_body, local_slot_delta=0, normalize_hibernation_constructor=False, apply_class_renames=False):
+def normalized_instructions(method_body, local_slot_delta=0, normalize_extracted_hook_constructor=False, apply_class_renames=False):
     raw, offsets, exception_rows = [], [], []
     in_exception_table = False
     active_switch = None
@@ -208,8 +208,8 @@ def normalized_instructions(method_body, local_slot_delta=0, normalize_hibernati
             else:
                 fail("expected instance receiver before extracted AppHibernation hook call")
             opcode = "invokestatic"
-        if (normalize_hibernation_constructor and opcode == "invokespecial"
-                and 'HiderModule$12."<init>":' in operand
+        if (normalize_extracted_hook_constructor and opcode == "invokespecial"
+                and re.search(r'HiderModule\$(?:11|12)\."<init>":', operand)
                 and "(Lcom/personal/applisthider/HiderModule;Ljava/util/Set;)V" in operand):
             if apply_class_renames:
                 # The extracted anonymous class no longer captures HiderModule.
@@ -276,15 +276,18 @@ def fail(message):
 baseline = parse_dump(sys.argv[1])
 candidate = parse_dump(sys.argv[2])
 
-# Moving the anonymous hibernation hook out of HiderModule renumbers the
-# remaining HiderModule$N classes. Restore their baseline identities.
+# Moving the AppHibernation and UsageStats anonymous hooks out of HiderModule
+# removes baseline classes $12 and $11 respectively. Restore all remaining
+# anonymous classes to their original baseline identities.
 class_renames = {
+    "com.personal.applisthider.UsageStatsHook$1":
+        "com.personal.applisthider.HiderModule$11",
     "com.personal.applisthider.AppHibernationHook$1":
         "com.personal.applisthider.HiderModule$12",
 }
 for old_number in range(13, 29):
     class_renames[
-        "com.personal.applisthider.HiderModule$" + str(old_number - 1)
+        "com.personal.applisthider.HiderModule$" + str(old_number - 2)
     ] = "com.personal.applisthider.HiderModule$" + str(old_number)
 # Keep the manually maintained policy internally consistent. This makes an
 # incomplete MOVED/EXPECTED_ADDED update fail closed instead of silently passing.
@@ -298,8 +301,8 @@ if not set(MOVED).issubset(ACCESS_RELAXED):
 if len(set(MOVED.values())) != len(EXPECTED_ADDED):
     fail("MOVED contains an unexpected helper-owner mapping")
 
-# Apply the mapping simultaneously: targets such as HiderModule$12 are
-# also source names whose candidate classes must first move to HiderModule$13.
+# Apply the mapping simultaneously because target names such as HiderModule$11
+# and $12 are also source names whose candidate classes must move to later IDs.
 renamed_classes = {
     current_name: candidate.pop(current_name)
     for current_name in class_renames
@@ -322,10 +325,10 @@ for class_name in sorted(baseline):
     if normalized_class_header(before["header"]) != normalized_class_header(
             after["header"], apply_class_renames=True):
         fail("class declaration (modifiers/extends/implements) changed in " + class_name)
-    if class_name == outer + "$12":
+    if class_name in {outer + "$11", outer + "$12"}:
         before_fields = [field for field in before["fields"] if "this$0" not in field]
         if before_fields != after["fields"]:
-            fail("captured-field change in moved AppHibernation anonymous hook")
+            fail("captured-field change in moved anonymous hook " + class_name)
         constructor_name = class_name.rsplit(".", 1)[1]
         before_constructors = [sig for sig in before["methods"] if method_name(sig) == constructor_name]
         after_constructors = [
@@ -333,7 +336,7 @@ for class_name in sorted(baseline):
             if method_name(normalized_signature(sig, apply_class_renames=True)) == constructor_name
         ]
         if len(before_constructors) != 1 or len(after_constructors) != 1:
-            fail("moved AppHibernation anonymous hook constructor inventory changed")
+            fail("moved anonymous hook constructor inventory changed: " + class_name)
         before_methods = {
             normalized_signature(sig): body for sig, body in before["methods"].items()
             if method_name(sig) != constructor_name
@@ -344,11 +347,11 @@ for class_name in sorted(baseline):
             if method_name(normalized_signature(sig, apply_class_renames=True)) != constructor_name
         }
         if set(before_methods) != set(after_methods):
-            fail("moved AppHibernation anonymous hook method inventory changed")
+            fail("moved anonymous hook method inventory changed: " + class_name)
         for signature in before_methods:
             if normalized_instructions(before_methods[signature]) != normalized_instructions(
                     after_methods[signature], apply_class_renames=True):
-                fail("moved AppHibernation anonymous hook method body changed: " + signature)
+                fail("moved anonymous hook method body changed in " + class_name + ": " + signature)
         continue
     if before["fields"] != after["fields"]:
         fail(f"field/class declaration change in {class_name}")
@@ -385,7 +388,7 @@ for helper, owner in MOVED.items():
     # The phase 2/3 support helpers were already static, so their local slots
     # must remain unchanged after extraction.
     local_slot_delta = 1 if helper in INSTANCE_HOOKS else 0
-    if normalized_instructions(old_matches[0], normalize_hibernation_constructor=(helper == "hookAppHibernationService")) != normalized_instructions(new_matches[0], local_slot_delta=local_slot_delta, normalize_hibernation_constructor=(helper == "hookAppHibernationService"), apply_class_renames=True):
+    if normalized_instructions(old_matches[0], normalize_extracted_hook_constructor=(helper in INSTANCE_HOOKS)) != normalized_instructions(new_matches[0], local_slot_delta=local_slot_delta, normalize_extracted_hook_constructor=(helper in INSTANCE_HOOKS), apply_class_renames=True):
         fail(f"moved method body changed: {helper}")
 
 for class_name in EXPECTED_ADDED:
