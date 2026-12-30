@@ -610,7 +610,7 @@ public class HiderModule implements IXposedHookLoadPackage {
     }
 
     /** Test-only fault injection for shell calls targeting package B. */
-    private static void maybeInjectFailClosedTest(XC_MethodHook.MethodHookParam param) {
+    static void maybeInjectFailClosedTest(XC_MethodHook.MethodHookParam param) {
         if (Binder.getCallingUid() != 2000 || !isFailClosedTestInjectionEnabled()) return;
         for (Object arg : param.args) {
             if ("com.personal.abuid.b".equals(arg)) {
