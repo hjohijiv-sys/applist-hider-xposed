@@ -128,7 +128,7 @@ def normalized_instructions(method_body, local_slot_delta=0):
         # javac selects compact local-variable opcodes (aload_0..aload_3)
         # differently after removing the instance receiver. Canonicalize
         # compact and indexed forms before comparing their slot identities.
-        compact = re.fullmatch(r"(aload|astore|iload|istore|lload|lstore|fload|fstore|dload|dstore)_(\\d+)", opcode)
+        compact = re.fullmatch(r"(aload|astore|iload|istore|lload|lstore|fload|fstore|dload|dstore)_(\d+)", opcode)
         if compact:
             opcode, operand = compact.group(1), compact.group(2)
         if opcode in {"aload", "astore", "iload", "istore", "lload", "lstore", "fload", "fstore", "dload", "dstore", "ret"} and operand.isdigit():
@@ -266,9 +266,11 @@ for helper, owner in MOVED.items():
     new_matches = [body for sig, body in candidate[new_class]["methods"].items() if method_name(sig) == helper]
     if len(old_matches) != 1 or len(new_matches) != 1:
         fail(f"expected exactly one moved method {helper}")
-    # The extracted hook is now static: its former implicit "this" slot
-    # disappeared, shifting every explicit local variable down by one.
-    if normalized_instructions(old_matches[0]) != normalized_instructions(new_matches[0], local_slot_delta=1):
+    # Only AppHibernationHook changed from an instance method to static.
+    # The phase 2/3 support helpers were already static, so their local slots
+    # must remain unchanged after extraction.
+    local_slot_delta = 1 if helper == "hookAppHibernationService" else 0
+    if normalized_instructions(old_matches[0]) != normalized_instructions(new_matches[0], local_slot_delta=local_slot_delta):
         fail(f"moved method body changed: {helper}")
 
 for class_name in EXPECTED_ADDED:
