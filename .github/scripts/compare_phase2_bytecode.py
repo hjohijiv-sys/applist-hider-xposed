@@ -34,9 +34,6 @@ EXPECTED_ADDED = {
     "com.personal.applisthider.CallerExemptions",
     "com.personal.applisthider.AppHibernationHook",
 }
-EXPECTED_SYNTHETIC_ADDED = {
-    "com.personal.applisthider.AppHibernationHook$1",
-}
 
 
 def parse_dump(path):
@@ -141,6 +138,8 @@ def normalized_instructions(method_body):
             if target:
                 value = int(target.group(1))
                 operand = operand[:target.start(1)] + "I" + str(offset_to_index.get(value, "?"))
+        if opcode == "invokevirtual" and "EXTRACTED.hookAppHibernationService:" in operand:
+            opcode = "invokestatic"
         normalized.append((opcode, operand.strip()))
 
     normalized_exceptions = [
@@ -158,7 +157,24 @@ def fail(message):
 
 baseline = parse_dump(sys.argv[1])
 candidate = parse_dump(sys.argv[2])
-if set(candidate) - set(baseline) != EXPECTED_ADDED | EXPECTED_SYNTHETIC_ADDED:
+
+# Moving the anonymous hibernation hook out of HiderModule renumbers the
+# remaining HiderModule$N classes. Restore their baseline identities.
+class_renames = {
+    "com.personal.applisthider.AppHibernationHook$1":
+        "com.personal.applisthider.HiderModule$12",
+}
+for old_number in range(13, 29):
+    class_renames[
+        "com.personal.applisthider.HiderModule$" + str(old_number - 1)
+    ] = "com.personal.applisthider.HiderModule$" + str(old_number)
+for current_name, baseline_name in class_renames.items():
+    if current_name in candidate:
+        if baseline_name in candidate:
+            fail("synthetic class rename collision: " + current_name)
+        candidate[baseline_name] = candidate.pop(current_name)
+
+if set(candidate) - set(baseline) != EXPECTED_ADDED:
     fail(f"unexpected added classes: {sorted(set(candidate) - set(baseline))}")
 if set(baseline) - set(candidate):
     fail(f"removed classes: {sorted(set(baseline) - set(candidate))}")
@@ -166,6 +182,24 @@ if set(baseline) - set(candidate):
 outer = "com.personal.applisthider.HiderModule"
 for class_name in sorted(baseline):
     before, after = baseline[class_name], candidate[class_name]
+    if class_name == outer + "$12":
+        before_fields = [field for field in before["fields"] if "this$0" not in field]
+        if before_fields != after["fields"]:
+            fail("captured-field change in moved AppHibernation anonymous hook")
+        before_methods = {
+            normalized_signature(sig): body for sig, body in before["methods"].items()
+            if method_name(sig) == "beforeHookedMethod"
+        }
+        after_methods = {
+            normalized_signature(sig): body for sig, body in after["methods"].items()
+            if method_name(sig) == "beforeHookedMethod"
+        }
+        if set(before_methods) != set(after_methods):
+            fail("moved AppHibernation anonymous hook method inventory changed")
+        for signature in before_methods:
+            if normalized_instructions(before_methods[signature]) != normalized_instructions(after_methods[signature]):
+                fail("AppHibernation anonymous hook body changed")
+        continue
     if before["fields"] != after["fields"]:
         fail(f"field/class declaration change in {class_name}")
     before_methods = {normalized_signature(sig): body for sig, body in before["methods"].items()}
