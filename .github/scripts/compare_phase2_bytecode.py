@@ -92,9 +92,19 @@ def method_name(signature):
     return match.group(1) if match else signature
 
 
-def normalized_signature(signature):
+def replace_class_names_once(value):
+    replacements = {}
     for current_name, baseline_name in class_renames.items():
-        signature = signature.replace(current_name, baseline_name)
+        replacements[current_name] = baseline_name
+        replacements[current_name.replace(".", "/")] = baseline_name.replace(".", "/")
+    pattern = re.compile("|".join(
+        re.escape(name) for name in sorted(replacements, key=len, reverse=True)
+    ))
+    return pattern.sub(lambda match: replacements[match.group(0)], value)
+
+
+def normalized_signature(signature):
+    signature = replace_class_names_once(signature)
     if method_name(signature) in ACCESS_RELAXED:
         return signature.replace("private static", "static", 1)
     return signature
@@ -152,9 +162,7 @@ def normalized_instructions(method_body, local_slot_delta=0, normalize_hibernati
                 field,
                 operand,
             )
-        for current_name, baseline_name in class_renames.items():
-            operand = operand.replace(current_name, baseline_name)
-            operand = operand.replace(current_name.replace(".", "/"), baseline_name.replace(".", "/"))
+        operand = replace_class_names_once(operand)
         if opcode == "invokevirtual" and "EXTRACTED.hookAppHibernationService:" in operand:
             # The extracted hook became static, so its former receiver load
             # (HiderModule.this) is no longer part of the call. Remove only
