@@ -143,6 +143,13 @@ def normalized_instructions(method_body):
             operand = operand.replace(current_name, baseline_name)
             operand = operand.replace(current_name.replace(".", "/"), baseline_name.replace(".", "/"))
         if opcode == "invokevirtual" and "EXTRACTED.hookAppHibernationService:" in operand:
+            # The extracted hook became static, so its former receiver load
+            # (HiderModule.this) is no longer part of the call. Remove only
+            # that receiver; keep the argument loads and call position intact.
+            if normalized and normalized[-1] == ("aload_0", ""):
+                normalized.pop()
+            else:
+                fail("expected instance receiver before extracted AppHibernation hook call")
             opcode = "invokestatic"
         normalized.append((opcode, operand.strip()))
 
