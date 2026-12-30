@@ -24,6 +24,7 @@ MOVED = {
     "isSelfCallerForPackage": "CallerExemptions",
     "isExclusiveSharedUidProcess": "CallerExemptions",
     "getActivityManagerService": "CallerExemptions",
+    "hookAppHibernationService": "AppHibernationHook",
 }
 ACCESS_RELAXED = {"getPackageManagerService", "logIsolatedResolveErrorOnce", "getSystemContext"} | set(MOVED)
 EXPECTED_ADDED = {
@@ -31,6 +32,10 @@ EXPECTED_ADDED = {
     "com.personal.applisthider.ProcessNames",
     "com.personal.applisthider.UidResolution",
     "com.personal.applisthider.CallerExemptions",
+    "com.personal.applisthider.AppHibernationHook",
+}
+EXPECTED_SYNTHETIC_ADDED = {
+    "com.personal.applisthider.AppHibernationHook$1",
 }
 
 
@@ -153,7 +158,7 @@ def fail(message):
 
 baseline = parse_dump(sys.argv[1])
 candidate = parse_dump(sys.argv[2])
-if set(candidate) - set(baseline) != EXPECTED_ADDED:
+if set(candidate) - set(baseline) != EXPECTED_ADDED | EXPECTED_SYNTHETIC_ADDED:
     fail(f"unexpected added classes: {sorted(set(candidate) - set(baseline))}")
 if set(baseline) - set(candidate):
     fail(f"removed classes: {sorted(set(baseline) - set(candidate))}")
@@ -166,7 +171,7 @@ for class_name in sorted(baseline):
     before_methods = {normalized_signature(sig): body for sig, body in before["methods"].items()}
     after_methods = {normalized_signature(sig): body for sig, body in after["methods"].items()}
 
-    if class_name in EXPECTED_ADDED:
+    if class_name in EXPECTED_ADDED | EXPECTED_SYNTHETIC_ADDED:
         if before_methods:
             fail(f"new class unexpectedly existed in baseline: {class_name}")
         continue
