@@ -4,7 +4,7 @@ import re
 import sys
 from pathlib import Path
 
-INSTANCE_HOOKS = {"hookAppHibernationService", "hookUsageStatsService", "hookRevokePermission", "hookEnableSuspendHidden", "hookUninstall", "hookClearUserData"}
+INSTANCE_HOOKS = {"hookAppHibernationService", "hookUsageStatsService", "hookRevokePermission", "hookEnableSuspendHidden", "hookUninstall", "hookClearUserData", "hookKillExtras", "hookSharedUidKillProcessFiltering"}
 
 MOVED = {
     "firstStringArg": "ArgExtractors",
@@ -32,8 +32,10 @@ MOVED = {
     "hookEnableSuspendHidden": "EnableSuspendHiddenHook",
     "hookUninstall": "UninstallHook",
     "hookClearUserData": "ClearUserDataHook",
+    "hookKillExtras": "KillExtrasHook",
+    "hookSharedUidKillProcessFiltering": "KillExtrasHook",
 }
-ACCESS_RELAXED = {"getPackageManagerService", "logIsolatedResolveErrorOnce", "getSystemContext", "runAppHibernationFailClosedSelfTestIfRequested", "setEnforcementBlockedResult", "isEnforcementHiddenPackage", "firstHiddenPackageForUid", "maybeInjectFailClosedTest", "extractUninstallPackageName", "notifyUninstallFailure", "notifyClearUserDataFailure"} | set(MOVED)
+ACCESS_RELAXED = {"getPackageManagerService", "logIsolatedResolveErrorOnce", "getSystemContext", "runAppHibernationFailClosedSelfTestIfRequested", "setEnforcementBlockedResult", "isEnforcementHiddenPackage", "firstHiddenPackageForUid", "maybeInjectFailClosedTest", "extractUninstallPackageName", "notifyUninstallFailure", "notifyClearUserDataFailure", "isUnsupportedKillUidSignatureTestEnabled", "maybeInjectPermissionChangeKillFailClosedTest", "maybeInjectSharedUidKillRegistrationTest", "maybeInjectSharedUidKillCleanupTest", "restoreSharedUidKillDepth", "isSharedUidKillCleanupTestEnabled", "isSharedUidKillFollowupTestEnabled", "isSharedUidKillFilteringActive", "processContainsHiddenPackage", "firstHiddenPackageForKillUid"} | set(MOVED)
 EXPECTED_ADDED = {
     "com.personal.applisthider.ArgExtractors",
     "com.personal.applisthider.ProcessNames",
@@ -45,6 +47,7 @@ EXPECTED_ADDED = {
     "com.personal.applisthider.EnableSuspendHiddenHook",
     "com.personal.applisthider.UninstallHook",
     "com.personal.applisthider.ClearUserDataHook",
+    "com.personal.applisthider.KillExtrasHook",
 }
 
 
@@ -100,7 +103,8 @@ ACCESS_RELAXED_FIELDS = {
     "APP_HIBERNATION_FAIL_CLOSED_TEST_MARKER", "appHibernationFailClosedTestRunning",
     "activityManagerService", "systemContext",
     "loggedSystemUiIdentityError", "loggedUidPackageResolveError",
-    "SUSPEND_HIDDEN_PACKAGES_EXTRA",
+    "SUSPEND_HIDDEN_PACKAGES_EXTRA", "SHARED_UID_KILL_EXTRA",
+    "PREVIOUS_KILL_DEPTH_EXTRA", "SHARED_UID_KILL_REGISTRATION_TEST_EXTRA", "inSharedUidKill",
 }
 
 
@@ -202,7 +206,7 @@ def normalized_instructions(method_body, local_slot_delta=0, normalize_extracted
             operand = re.sub(r"\s+//", " //", operand)
         for helper in set(MOVED) | ACCESS_RELAXED:
             operand = re.sub(
-                r"(?:com/personal/applisthider/(?:HiderModule|AppHibernationHook|UsageStatsHook|RevokePermissionHook|EnableSuspendHiddenHook|UninstallHook|ClearUserDataHook|ArgExtractors|ProcessNames|UidResolution|CallerExemptions)\.)?"
+                r"(?:com/personal/applisthider/(?:HiderModule|AppHibernationHook|UsageStatsHook|RevokePermissionHook|EnableSuspendHiddenHook|UninstallHook|ClearUserDataHook|KillExtrasHook|ArgExtractors|ProcessNames|UidResolution|CallerExemptions)\.)?"
                 + re.escape(helper) + r"(?=:)",
                 "EXTRACTED." + helper,
                 operand,
@@ -225,14 +229,21 @@ def normalized_instructions(method_body, local_slot_delta=0, normalize_extracted
                 fail("expected instance receiver before extracted hook call")
             opcode = "invokestatic"
         if (normalize_extracted_hook_constructor and opcode == "invokespecial"
-                and re.search(r'HiderModule\$(?:6|7|11|12|23|24)\."<init>":', operand)
+                and re.search(r'HiderModule\$(?:6|7|8|9|10|11|12|23|24)\."<init>":', operand)
                 and ("(Lcom/personal/applisthider/HiderModule;Ljava/util/Set;" in operand
                      or "(Lcom/personal/applisthider/HiderModule;ZLjava/util/Set;Ljava/lang/String;ZZ)V" in operand
+                     or "(Lcom/personal/applisthider/HiderModule;ZLjava/lang/String;ZLjava/lang/reflect/Method;Ljava/util/Set;)V" in operand
+                     or "(Lcom/personal/applisthider/HiderModule;Ljava/util/Set;)V" in operand
                      or (apply_class_renames
                          and ("(ZLjava/util/Set;Ljava/lang/String;ZZ)V" in operand
                               or "(Ljava/util/Set;)V" in operand)))):
             # RevokePermission also captures the reflected Method argument.
-            if 'HiderModule$24."<init>":' in operand:
+            if 'HiderModule$8."<init>":' in operand:
+                # Exact KillExtras capture order: isKillUid, name,
+                # supported signature, reflected Method, hidden set.
+                captured_loads = [("iload", "14"), ("aload", "13"), ("iload", "17"),
+                                  ("aload", "12"), ("aload", "2")]
+            elif 'HiderModule$24."<init>":' in operand:
                 # Exact EnableSuspendHidden capture order:
                 # boolean isAppEnabled, Set hidden, String name,
                 # boolean isComponentEnabled, boolean isSuspended.
@@ -309,9 +320,9 @@ def fail(message):
 baseline = parse_dump(sys.argv[1])
 candidate = parse_dump(sys.argv[2])
 
-# Moving AppHibernation, UsageStats, RevokePermission, EnableSuspendHidden, Uninstall, and ClearUserData hooks out of HiderModule
-# removes baseline classes $12, $11, $23, $24, $6, and $7 respectively. Restore the remaining
-# anonymous classes to their original baseline identities.
+# Moving AppHibernation, UsageStats, RevokePermission, EnableSuspendHidden, Uninstall,
+# ClearUserData, and KillExtras hooks out of HiderModule removes baseline classes
+# $12, $11, $23, $24, $6, $7, $8, $9, and $10 respectively. Restore remaining identities.
 class_renames = {
     "com.personal.applisthider.UsageStatsHook$1":
         "com.personal.applisthider.HiderModule$11",
@@ -325,20 +336,22 @@ class_renames = {
         "com.personal.applisthider.HiderModule$6",
     "com.personal.applisthider.ClearUserDataHook$1":
         "com.personal.applisthider.HiderModule$7",
+    "com.personal.applisthider.KillExtrasHook$1":
+        "com.personal.applisthider.HiderModule$8",
+    "com.personal.applisthider.KillExtrasHook$2":
+        "com.personal.applisthider.HiderModule$9",
+    "com.personal.applisthider.KillExtrasHook$3":
+        "com.personal.applisthider.HiderModule$10",
 }
-for old_number in range(8, 11):
-    class_renames[
-        "com.personal.applisthider.HiderModule$" + str(old_number - 2)
-    ] = "com.personal.applisthider.HiderModule$" + str(old_number)
 for old_number in range(13, 23):
     class_renames[
-        "com.personal.applisthider.HiderModule$" + str(old_number - 4)
+        "com.personal.applisthider.HiderModule$" + str(old_number - 7)
     ] = "com.personal.applisthider.HiderModule$" + str(old_number)
-# After the six extracted anonymous classes ($6, $7, $11, $12, $23, $24),
-# candidate numbering resumes at $21 but baseline numbering resumes at $25.
+# After the nine extracted anonymous classes ($6-$12, $23, $24),
+# candidate numbering resumes at $16 while baseline numbering resumes at $25.
 for old_number in range(25, 29):
     class_renames[
-        "com.personal.applisthider.HiderModule$" + str(old_number - 6)
+        "com.personal.applisthider.HiderModule$" + str(old_number - 9)
     ] = "com.personal.applisthider.HiderModule$" + str(old_number)
 # Keep the manually maintained policy internally consistent. This makes an
 # incomplete MOVED/EXPECTED_ADDED update fail closed instead of silently passing.
@@ -376,7 +389,7 @@ for class_name in sorted(baseline):
     if normalized_class_header(before["header"], class_name=class_name) != normalized_class_header(
             after["header"], apply_class_renames=True, class_name=class_name):
         fail("class declaration (modifiers/extends/implements) changed in " + class_name)
-    if class_name in {outer + "$6", outer + "$7", outer + "$11", outer + "$12", outer + "$23", outer + "$24"}:
+    if class_name in {outer + "$6", outer + "$7", outer + "$8", outer + "$9", outer + "$10", outer + "$11", outer + "$12", outer + "$23", outer + "$24"}:
         before_fields = [field for field in before["fields"] if "this$0" not in field]
         if before_fields != after["fields"]:
             fail("captured-field change in moved anonymous hook " + class_name)
@@ -448,9 +461,8 @@ for helper, owner in MOVED.items():
     new_matches = [body for sig, body in candidate[new_class]["methods"].items() if method_name(sig) == helper]
     if len(old_matches) != 1 or len(new_matches) != 1:
         fail(f"expected exactly one moved method {helper}")
-    # Only AppHibernationHook changed from an instance method to static.
-    # The phase 2/3 support helpers were already static, so their local slots
-    # must remain unchanged after extraction.
+    # Extracted hook methods were instance methods and become static; the phase
+    # 2/3 support helpers were already static and retain their local slots.
     local_slot_delta = 1 if helper in INSTANCE_HOOKS else 0
     if normalized_instructions(old_matches[0], normalize_extracted_hook_constructor=(helper in INSTANCE_HOOKS)) != normalized_instructions(new_matches[0], local_slot_delta=local_slot_delta, normalize_extracted_hook_constructor=(helper in INSTANCE_HOOKS), apply_class_renames=True):
         fail(f"moved method body changed: {helper}")
