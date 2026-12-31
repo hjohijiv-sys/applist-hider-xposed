@@ -239,10 +239,14 @@ def normalized_instructions(method_body, local_slot_delta=0, normalize_extracted
                 if outer_index < 0 or normalized[outer_index][:2] != ("aload", "0"):
                     fail("unexpected baseline captured-outer constructor argument sequence")
                 normalized.pop(outer_index)
-            operand = operand.replace(
-                "(Lcom/personal/applisthider/HiderModule;Ljava/util/Set;",
-                "(Ljava/util/Set;",
-                1,
+            # The baseline anonymous constructor captures the outer HiderModule
+            # before its hook-specific captures. Remove that first descriptor
+            # parameter regardless of the type of the next captured argument.
+            operand = re.sub(
+                r"\\(Lcom/personal/applisthider/HiderModule;",
+                "(",
+                operand,
+                count=1,
             )
 
         if opcode in {"tableswitch", "lookupswitch"}:
