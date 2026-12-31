@@ -364,11 +364,15 @@ for class_name in sorted(baseline):
         if class_name == outer + "$24":
             expected_before = before_constructors[0]
             expected_after = after_constructors[0]
-            outer_parameter = "(com.personal.applisthider.HiderModule, "
-            if outer_parameter not in expected_before:
+            before_parameters = re.search(r"\\((.*)\\);$", expected_before)
+            after_parameters = re.search(r"\\((.*)\\);$", expected_after)
+            if before_parameters is None or after_parameters is None:
+                fail("EnableSuspendHidden constructor signature could not be parsed")
+            before_types = [item.strip() for item in before_parameters.group(1).split(",")]
+            after_types = [item.strip() for item in after_parameters.group(1).split(",")]
+            if not before_types or before_types[0] != "com.personal.applisthider.HiderModule":
                 fail("EnableSuspendHidden baseline constructor is missing captured outer parameter")
-            expected_before = expected_before.replace(outer_parameter, "(", 1)
-            if expected_before != expected_after:
+            if before_types[1:] != after_types:
                 fail("EnableSuspendHidden captured constructor parameter types/order changed")
         before_methods = {
             normalized_signature(sig): body for sig, body in before["methods"].items()
