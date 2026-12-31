@@ -295,10 +295,17 @@ def normalized_instructions(method_body, local_slot_delta=0, normalize_extracted
 
     # Build branch-target indices after normalization. Removed receiver and
     # captured-outer loads must not leave stale instruction indices behind.
-    normalized_offset_to_index = {
-        offsets[source_index]: normalized_index
+    normalized_offset_to_index = {}
+    next_normalized_index = None
+    retained_by_source = {
+        source_index: normalized_index
         for normalized_index, source_index in enumerate(normalized_source_indices)
     }
+    for source_index in range(len(offsets) - 1, -1, -1):
+        if source_index in retained_by_source:
+            next_normalized_index = retained_by_source[source_index]
+        if next_normalized_index is not None:
+            normalized_offset_to_index[offsets[source_index]] = next_normalized_index
     normalized_with_branches = []
     for opcode, operand, raw_cases in normalized:
         if opcode in {"tableswitch", "lookupswitch"}:
