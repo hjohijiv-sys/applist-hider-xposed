@@ -427,8 +427,10 @@ for class_name in sorted(baseline):
             after_parameters = re.search(r"\((.*)\);$", expected_after)
             if before_parameters is None or after_parameters is None:
                 fail("AppOps constructor signature could not be parsed")
-            before_types = [item.strip() for item in before_parameters.group(1).split(",")]
-            after_types = [item.strip() for item in after_parameters.group(1).split(",")]
+            before_types = ([item.strip() for item in before_parameters.group(1).split(",")]
+                            if before_parameters.group(1).strip() else [])
+            after_types = ([item.strip() for item in after_parameters.group(1).split(",")]
+                           if after_parameters.group(1).strip() else [])
             if not before_types or before_types[0] != "com.personal.applisthider.HiderModule":
                 fail("AppOps baseline constructor is missing captured outer parameter")
             if before_types[1:] != after_types:
