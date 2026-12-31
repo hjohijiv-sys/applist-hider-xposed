@@ -265,6 +265,10 @@ def normalized_instructions(method_body, local_slot_delta=0, normalize_extracted
                      or "(Lcom/personal/applisthider/HiderModule;ZLjava/util/Set;Ljava/lang/String;ZZ)V" in operand
                      or "(Lcom/personal/applisthider/HiderModule;ZLjava/lang/String;ZLjava/lang/reflect/Method;Ljava/util/Set;)V" in operand
                      or "(Lcom/personal/applisthider/HiderModule;Ljava/util/Set;)V" in operand
+                     or re.search(
+                         r'HiderModule\$(?:13|14|15|16)\."<init>":\(Lcom/personal/applisthider/HiderModule;\)V',
+                         operand,
+                     ) is not None
                      or 'HiderModule$19."<init>":(Lcom/personal/applisthider/HiderModule;)V' in operand
                      or (apply_class_renames
                          and ("(ZLjava/util/Set;Ljava/lang/String;ZZ)V" in operand
@@ -279,6 +283,10 @@ def normalized_instructions(method_body, local_slot_delta=0, normalize_extracted
             elif 'HiderModule$17."<init>":' in operand or 'HiderModule$18."<init>":' in operand:
                 # AppOps hooks capture only the hidden set after extraction.
                 captured_loads = [("aload", "1")] if apply_class_renames else [("aload", "2")]
+            elif re.search(r'HiderModule\$(?:13|14|15|16)\."<init>":', operand):
+                # NetworkPolicy callbacks capture only the enclosing HiderModule
+                # in the baseline; the extracted static hook has no outer capture.
+                captured_loads = []
             elif 'HiderModule$19."<init>":' in operand:
                 # The AppOps boot-completed callback has no captured values.
                 captured_loads = []
