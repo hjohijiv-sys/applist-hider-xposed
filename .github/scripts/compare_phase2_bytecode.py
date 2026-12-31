@@ -243,7 +243,7 @@ def normalized_instructions(method_body, local_slot_delta=0, normalize_extracted
             # before its hook-specific captures. Remove that first descriptor
             # parameter regardless of the type of the next captured argument.
             operand = re.sub(
-                r"\\(Lcom/personal/applisthider/HiderModule;",
+                r"\(Lcom/personal/applisthider/HiderModule;",
                 "(",
                 operand,
                 count=1,
