@@ -525,8 +525,35 @@ for helper, owner in MOVED.items():
     # Extracted hook methods were instance methods and become static; the phase
     # 2/3 support helpers were already static and retain their local slots.
     local_slot_delta = 1 if helper in INSTANCE_HOOKS else 0
-    if normalized_instructions(old_matches[0], normalize_extracted_hook_constructor=(helper in INSTANCE_HOOKS)) != normalized_instructions(new_matches[0], local_slot_delta=local_slot_delta, normalize_extracted_hook_constructor=(helper in INSTANCE_HOOKS), apply_class_renames=True):
-        fail(f"moved method body changed: {helper}")
+    before_normalized = normalized_instructions(
+        old_matches[0],
+        normalize_extracted_hook_constructor=(helper in INSTANCE_HOOKS),
+    )
+    after_normalized = normalized_instructions(
+        new_matches[0],
+        local_slot_delta=local_slot_delta,
+        normalize_extracted_hook_constructor=(helper in INSTANCE_HOOKS),
+        apply_class_renames=True,
+    )
+    if before_normalized != after_normalized:
+        before_instructions, before_exceptions = before_normalized
+        after_instructions, after_exceptions = after_normalized
+        limit = min(len(before_instructions), len(after_instructions))
+        mismatch = next(
+            (index for index in range(limit)
+             if before_instructions[index] != after_instructions[index]),
+            limit,
+        )
+        fail(
+            f"moved method body changed: {helper}; "
+            f"first_instruction_mismatch={mismatch}; "
+            f"baseline_length={len(before_instructions)}; "
+            f"candidate_length={len(after_instructions)}; "
+            f"baseline={before_instructions[mismatch:mismatch+4]}; "
+            f"candidate={after_instructions[mismatch:mismatch+4]}; "
+            f"baseline_exceptions={before_exceptions}; "
+            f"candidate_exceptions={after_exceptions}"
+        )
 
 for class_name in EXPECTED_ADDED:
     if candidate[class_name]["fields"]:
