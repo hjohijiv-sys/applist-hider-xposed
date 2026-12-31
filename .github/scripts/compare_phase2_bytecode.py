@@ -4,7 +4,7 @@ import re
 import sys
 from pathlib import Path
 
-INSTANCE_HOOKS = {"hookAppHibernationService", "hookUsageStatsService", "hookRevokePermission", "hookEnableSuspendHidden", "hookUninstall", "hookClearUserData", "hookKillExtras", "hookSharedUidKillProcessFiltering"}
+INSTANCE_HOOKS = {"hookAppHibernationService", "hookUsageStatsService", "hookRevokePermission", "hookEnableSuspendHidden", "hookUninstall", "hookClearUserData", "hookKillExtras", "hookSharedUidKillProcessFiltering", "hookAppOps"}
 
 MOVED = {
     "firstStringArg": "ArgExtractors",
@@ -34,8 +34,10 @@ MOVED = {
     "hookClearUserData": "ClearUserDataHook",
     "hookKillExtras": "KillExtrasHook",
     "hookSharedUidKillProcessFiltering": "KillExtrasHook",
+    "hookAppOps": "AppOpsHook",
+    "hookAppOpsReadDiagnostics": "AppOpsHook",
 }
-ACCESS_RELAXED = {"getPackageManagerService", "logIsolatedResolveErrorOnce", "getSystemContext", "runAppHibernationFailClosedSelfTestIfRequested", "setEnforcementBlockedResult", "isEnforcementHiddenPackage", "firstHiddenPackageForUid", "maybeInjectFailClosedTest", "extractUninstallPackageName", "notifyUninstallFailure", "notifyClearUserDataFailure", "isUnsupportedKillUidSignatureTestEnabled", "maybeInjectPermissionChangeKillFailClosedTest", "maybeInjectSharedUidKillRegistrationTest", "maybeInjectSharedUidKillCleanupTest", "restoreSharedUidKillDepth", "isSharedUidKillCleanupTestEnabled", "isSharedUidKillFollowupTestEnabled", "isSharedUidKillFilteringActive", "processContainsHiddenPackage", "firstHiddenPackageForKillUid"} | set(MOVED)
+ACCESS_RELAXED = {"getPackageManagerService", "logIsolatedResolveErrorOnce", "getSystemContext", "runAppHibernationFailClosedSelfTestIfRequested", "setEnforcementBlockedResult", "isEnforcementHiddenPackage", "firstHiddenPackageForUid", "maybeInjectFailClosedTest", "extractUninstallPackageName", "notifyUninstallFailure", "notifyClearUserDataFailure", "isUnsupportedKillUidSignatureTestEnabled", "maybeInjectPermissionChangeKillFailClosedTest", "maybeInjectSharedUidKillRegistrationTest", "maybeInjectSharedUidKillCleanupTest", "restoreSharedUidKillDepth", "isSharedUidKillCleanupTestEnabled", "isSharedUidKillFollowupTestEnabled", "isSharedUidKillFilteringActive", "processContainsHiddenPackage", "firstHiddenPackageForKillUid", "decideAppOpsWrite", "logProtectedAppOpsWrite", "hasExpectedSetUidModeSignature", "hasExpectedSetModeSignature", "firstEnforcementHiddenPackageForUid", "resolveAppOpsResetUserIds", "captureAppOpsServiceForReconciliation", "hookAppOpsBootCompleted", "isProtectedAppOpCode", "describeAppOpsMode", "logAppOpsReadTrace", "hookAppOpsReadDiagnostics"} | set(MOVED)
 EXPECTED_ADDED = {
     "com.personal.applisthider.ArgExtractors",
     "com.personal.applisthider.ProcessNames",
@@ -48,6 +50,7 @@ EXPECTED_ADDED = {
     "com.personal.applisthider.UninstallHook",
     "com.personal.applisthider.ClearUserDataHook",
     "com.personal.applisthider.KillExtrasHook",
+    "com.personal.applisthider.AppOpsHook",
 }
 
 
@@ -105,6 +108,7 @@ ACCESS_RELAXED_FIELDS = {
     "loggedSystemUiIdentityError", "loggedUidPackageResolveError",
     "SUSPEND_HIDDEN_PACKAGES_EXTRA", "SHARED_UID_KILL_EXTRA",
     "PREVIOUS_KILL_DEPTH_EXTRA", "SHARED_UID_KILL_REGISTRATION_TEST_EXTRA", "inSharedUidKill",
+    "LOG_ONLY", "appOpsProtectionInitialized",
 }
 
 
@@ -310,6 +314,9 @@ def normalized_class_header(header, apply_class_renames=False, class_name=None):
         fail("missing class declaration")
     if class_name == "com.personal.applisthider.HiderModule$HiddenPackageLookup":
         header = header.replace("private static final class", "static final class", 1)
+    if class_name == "com.personal.applisthider.HiderModule$AppOpsVerdict":
+        header = header.replace("private static final class", "static final class", 1)
+        header = header.replace("private static enum", "static enum", 1)
     return replace_class_names_once(header) if apply_class_renames else header
 
 def fail(message):
