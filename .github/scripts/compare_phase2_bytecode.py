@@ -307,9 +307,11 @@ for old_number in range(13, 23):
     class_renames[
         "com.personal.applisthider.HiderModule$" + str(old_number - 2)
     ] = "com.personal.applisthider.HiderModule$" + str(old_number)
-for old_number in range(24, 29):
+# After the four extracted anonymous classes ($11, $12, $23, $24),
+# candidate numbering resumes at $21 but baseline numbering resumes at $25.
+for old_number in range(25, 29):
     class_renames[
-        "com.personal.applisthider.HiderModule$" + str(old_number - 3)
+        "com.personal.applisthider.HiderModule$" + str(old_number - 4)
     ] = "com.personal.applisthider.HiderModule$" + str(old_number)
 # Keep the manually maintained policy internally consistent. This makes an
 # incomplete MOVED/EXPECTED_ADDED update fail closed instead of silently passing.
