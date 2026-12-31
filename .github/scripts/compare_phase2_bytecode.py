@@ -233,7 +233,7 @@ def normalized_instructions(method_body, local_slot_delta=0, normalize_extracted
                 fail("expected instance receiver before extracted hook call")
             opcode = "invokestatic"
         if (normalize_extracted_hook_constructor and opcode == "invokespecial"
-                and re.search(r'HiderModule\$(?:6|7|8|9|10|11|12|23|24)\."<init>":', operand)
+                and re.search(r'HiderModule\$(?:6|7|8|9|10|11|12|17|18|19|23|24)\."<init>":', operand)
                 and ("(Lcom/personal/applisthider/HiderModule;Ljava/util/Set;" in operand
                      or "(Lcom/personal/applisthider/HiderModule;ZLjava/util/Set;Ljava/lang/String;ZZ)V" in operand
                      or "(Lcom/personal/applisthider/HiderModule;ZLjava/lang/String;ZLjava/lang/reflect/Method;Ljava/util/Set;)V" in operand
@@ -247,6 +247,12 @@ def normalized_instructions(method_body, local_slot_delta=0, normalize_extracted
                 # supported signature, reflected Method, hidden set.
                 captured_loads = [("iload", "14"), ("aload", "13"), ("iload", "17"),
                                   ("aload", "12"), ("aload", "2")]
+            elif 'HiderModule$17."<init>":' in operand or 'HiderModule$18."<init>":' in operand:
+                # AppOps hooks capture only the hidden set after extraction.
+                captured_loads = [("aload", "1")] if apply_class_renames else [("aload", "2")]
+            elif 'HiderModule$19."<init>":' in operand:
+                # The AppOps boot-completed callback has no captured values.
+                captured_loads = []
             elif 'HiderModule$24."<init>":' in operand:
                 # Exact EnableSuspendHidden capture order:
                 # boolean isAppEnabled, Set hidden, String name,
@@ -349,17 +355,23 @@ class_renames = {
         "com.personal.applisthider.HiderModule$9",
     "com.personal.applisthider.KillExtrasHook$3":
         "com.personal.applisthider.HiderModule$10",
+    "com.personal.applisthider.AppOpsHook$1":
+        "com.personal.applisthider.HiderModule$17",
+    "com.personal.applisthider.AppOpsHook$2":
+        "com.personal.applisthider.HiderModule$18",
+    "com.personal.applisthider.AppOpsHook$3":
+        "com.personal.applisthider.HiderModule$19",
+    "com.personal.applisthider.AppOpsHook$4":
+        "com.personal.applisthider.HiderModule$20",
 }
-for old_number in range(13, 23):
-    class_renames[
-        "com.personal.applisthider.HiderModule$" + str(old_number - 7)
-    ] = "com.personal.applisthider.HiderModule$" + str(old_number)
-# After the nine extracted anonymous classes ($6-$12, $23, $24),
-# candidate numbering resumes at $16 while baseline numbering resumes at $25.
+# Earlier extractions removed baseline $6-$12; AppOps removes $17-$19.
+for old_number in range(13, 17):
+    class_renames["com.personal.applisthider.HiderModule$" + str(old_number - 7)] = "com.personal.applisthider.HiderModule$" + str(old_number)
+for old_number in range(21, 23):
+    class_renames["com.personal.applisthider.HiderModule$" + str(old_number - 11)] = "com.personal.applisthider.HiderModule$" + str(old_number)
+# Candidate $12-$15 resume baseline identities $25-$28.
 for old_number in range(25, 29):
-    class_renames[
-        "com.personal.applisthider.HiderModule$" + str(old_number - 9)
-    ] = "com.personal.applisthider.HiderModule$" + str(old_number)
+    class_renames["com.personal.applisthider.HiderModule$" + str(old_number - 13)] = "com.personal.applisthider.HiderModule$" + str(old_number)
 # Keep the manually maintained policy internally consistent. This makes an
 # incomplete MOVED/EXPECTED_ADDED update fail closed instead of silently passing.
 expected_helper_classes = {
@@ -396,7 +408,7 @@ for class_name in sorted(baseline):
     if normalized_class_header(before["header"], class_name=class_name) != normalized_class_header(
             after["header"], apply_class_renames=True, class_name=class_name):
         fail("class declaration (modifiers/extends/implements) changed in " + class_name)
-    if class_name in {outer + "$6", outer + "$7", outer + "$8", outer + "$9", outer + "$10", outer + "$11", outer + "$12", outer + "$23", outer + "$24"}:
+    if class_name in {outer + "$6", outer + "$7", outer + "$8", outer + "$9", outer + "$10", outer + "$11", outer + "$12", outer + "$17", outer + "$18", outer + "$19", outer + "$23", outer + "$24"}:
         before_fields = [field for field in before["fields"] if "this$0" not in field]
         if before_fields != after["fields"]:
             fail("captured-field change in moved anonymous hook " + class_name)
@@ -408,6 +420,19 @@ for class_name in sorted(baseline):
         ]
         if len(before_constructors) != 1 or len(after_constructors) != 1:
             fail("moved anonymous hook constructor inventory changed: " + class_name)
+        if class_name in {outer + "$17", outer + "$18", outer + "$19"}:
+            expected_before = before_constructors[0]
+            expected_after = after_constructors[0]
+            before_parameters = re.search(r"\((.*)\);$", expected_before)
+            after_parameters = re.search(r"\((.*)\);$", expected_after)
+            if before_parameters is None or after_parameters is None:
+                fail("AppOps constructor signature could not be parsed")
+            before_types = [item.strip() for item in before_parameters.group(1).split(",")]
+            after_types = [item.strip() for item in after_parameters.group(1).split(",")]
+            if not before_types or before_types[0] != "com.personal.applisthider.HiderModule":
+                fail("AppOps baseline constructor is missing captured outer parameter")
+            if before_types[1:] != after_types:
+                fail("AppOps captured constructor parameter types/order changed")
         if class_name == outer + "$24":
             expected_before = before_constructors[0]
             expected_after = after_constructors[0]
