@@ -193,7 +193,7 @@ def normalized_instructions(method_body, local_slot_delta=0, normalize_extracted
         operand = re.sub(r"#\d+\s*", "", operand)
         for helper in set(MOVED) | ACCESS_RELAXED:
             operand = re.sub(
-                r"(?:com/personal/applisthider/(?:HiderModule|AppHibernationHook|UsageStatsHook|RevokePermissionHook|EnableSuspendHiddenHook|ArgExtractors|ProcessNames|UidResolution|CallerExemptions)\.)?"
+                r"(?:com/personal/applisthider/(?:HiderModule|AppHibernationHook|UsageStatsHook|RevokePermissionHook|EnableSuspendHiddenHook|UninstallHook|ArgExtractors|ProcessNames|UidResolution|CallerExemptions)\.)?"
                 + re.escape(helper) + r"(?=:)",
                 "EXTRACTED." + helper,
                 operand,
@@ -213,7 +213,7 @@ def normalized_instructions(method_body, local_slot_delta=0, normalize_extracted
             if len(normalized) >= 3 and normalized[-3][:2] == ("aload", "0"):
                 normalized.pop(-3)
             else:
-                fail("expected instance receiver before extracted AppHibernation hook call")
+                fail("expected instance receiver before extracted hook call")
             opcode = "invokestatic"
         if (normalize_extracted_hook_constructor and opcode == "invokespecial"
                 and re.search(r'HiderModule\$(?:6|11|12|23|24)\."<init>":', operand)
