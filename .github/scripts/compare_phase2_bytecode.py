@@ -484,8 +484,18 @@ for class_name in sorted(baseline):
              f"extra={sorted(set(after_methods)-expected_signatures)}")
 
     for signature in expected_signatures:
-        if normalized_instructions(before_methods[signature]) != normalized_instructions(after_methods[signature], apply_class_renames=True):
-            fail(f"instruction/exception-table change in {class_name}: {signature}")
+        before_normalized = normalized_instructions(before_methods[signature])
+        after_normalized = normalized_instructions(after_methods[signature], apply_class_renames=True)
+        if before_normalized != after_normalized:
+            limit = min(len(before_normalized[0]), len(after_normalized[0]))
+            mismatch = next((i for i in range(limit)
+                             if before_normalized[0][i] != after_normalized[0][i]), limit)
+            fail(f"instruction/exception-table change in {class_name}: {signature}; "
+                 f"first_instruction_mismatch={mismatch}; "
+                 f"baseline={before_normalized[0][mismatch:mismatch+3]}; "
+                 f"candidate={after_normalized[0][mismatch:mismatch+3]}; "
+                 f"baseline_exceptions={before_normalized[1]}; "
+                 f"candidate_exceptions={after_normalized[1]}")
 
 for helper, owner in MOVED.items():
     old_matches = [body for sig, body in baseline[outer]["methods"].items() if method_name(sig) == helper]
