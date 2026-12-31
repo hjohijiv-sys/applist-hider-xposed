@@ -193,6 +193,10 @@ def normalized_instructions(method_body, local_slot_delta=0, normalize_extracted
             if len(parts) == 2 and parts[0].strip().isdigit():
                 operand = str(int(parts[0].strip()) + local_slot_delta) + "," + parts[1].strip()
         operand = re.sub(r"#\d+\s*", "", operand)
+        # javap aligns invokeinterface operands to constant-pool column width;
+        # changing pool indices can add padding spaces without changing bytecode.
+        if opcode == "invokeinterface":
+            operand = re.sub(r",\s+", ", ", operand)
         for helper in set(MOVED) | ACCESS_RELAXED:
             operand = re.sub(
                 r"(?:com/personal/applisthider/(?:HiderModule|AppHibernationHook|UsageStatsHook|RevokePermissionHook|EnableSuspendHiddenHook|UninstallHook|ClearUserDataHook|ArgExtractors|ProcessNames|UidResolution|CallerExemptions)\.)?"
@@ -327,7 +331,7 @@ for old_number in range(13, 23):
     class_renames[
         "com.personal.applisthider.HiderModule$" + str(old_number - 4)
     ] = "com.personal.applisthider.HiderModule$" + str(old_number)
-# After the five extracted anonymous classes ($6, $11, $12, $23, $24),
+# After the six extracted anonymous classes ($6, $7, $11, $12, $23, $24),
 # candidate numbering resumes at $21 but baseline numbering resumes at $25.
 for old_number in range(25, 29):
     class_renames[
