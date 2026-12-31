@@ -229,11 +229,35 @@ def normalized_instructions(method_body, local_slot_delta=0, normalize_extracted
                 "EXTRACTED." + helper + ":" in operand
                 for helper in INSTANCE_HOOKS
         ):
-            if len(normalized) >= 3 and normalized[-3][:2] == ("aload", "0"):
-                normalized.pop(-3)
-                normalized_source_indices.pop(-3)
-            else:
+            # The receiver precedes the method arguments on the operand stack.
+            # Locate it from the descriptor rather than assuming every hook
+            # receives two arguments (NetworkPolicy receives only LoadPackageParam).
+            descriptor = re.search(r":\((.*?)\)", operand)
+            if descriptor is None:
+                fail("could not parse extracted hook invocation descriptor")
+            parameters = descriptor.group(1)
+            argument_count = 0
+            position = 0
+            while position < len(parameters):
+                while position < len(parameters) and parameters[position] == "[":
+                    position += 1
+                if position >= len(parameters):
+                    fail("invalid extracted hook invocation descriptor")
+                if parameters[position] == "L":
+                    end = parameters.find(";", position)
+                    if end < 0:
+                        fail("invalid object parameter in extracted hook descriptor")
+                    position = end + 1
+                elif parameters[position] in "BCDFIJSZ":
+                    position += 1
+                else:
+                    fail("invalid parameter type in extracted hook descriptor")
+                argument_count += 1
+            receiver_index = len(normalized) - argument_count - 1
+            if receiver_index < 0 or normalized[receiver_index][:2] != ("aload", "0"):
                 fail("expected instance receiver before extracted hook call")
+            normalized.pop(receiver_index)
+            normalized_source_indices.pop(receiver_index)
             opcode = "invokestatic"
         if (normalize_extracted_hook_constructor and opcode == "invokespecial"
                 and re.search(r'HiderModule\$(?:6|7|8|9|10|11|12|17|18|19|23|24)\."<init>":', operand)
