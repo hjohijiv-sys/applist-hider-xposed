@@ -185,10 +185,9 @@ def normalized_instructions(method_body, local_slot_delta=0, normalize_extracted
     if active_switch is not None:
         fail("unterminated switch table in bytecode dump")
 
-    normalized_offset_to_index = {}
     normalized = []
-    for offset, (opcode, operand, switch_cases) in zip(offsets, raw):
-        normalized_offset_to_index[offset] = len(normalized)
+    normalized_source_indices = []
+    for source_index, (offset, (opcode, operand, switch_cases)) in enumerate(zip(offsets, raw)):
         if opcode == "ldc_w":
             opcode = "ldc"
         compact = re.fullmatch(r"(aload|astore|iload|istore|lload|lstore|fload|fstore|dload|dstore)_(\d+)", opcode)
@@ -229,6 +228,7 @@ def normalized_instructions(method_body, local_slot_delta=0, normalize_extracted
         ):
             if len(normalized) >= 3 and normalized[-3][:2] == ("aload", "0"):
                 normalized.pop(-3)
+                normalized_source_indices.pop(-3)
             else:
                 fail("expected instance receiver before extracted hook call")
             opcode = "invokestatic"
@@ -274,6 +274,7 @@ def normalized_instructions(method_body, local_slot_delta=0, normalize_extracted
                 if outer_index < 0 or normalized[outer_index][:2] != ("aload", "0"):
                     fail("unexpected baseline captured-outer constructor argument sequence")
                 normalized.pop(outer_index)
+                normalized_source_indices.pop(outer_index)
             # The baseline anonymous constructor captures the outer HiderModule
             # before its hook-specific captures. Remove that first descriptor
             # parameter regardless of the type of the next captured argument.
@@ -290,7 +291,14 @@ def normalized_instructions(method_body, local_slot_delta=0, normalize_extracted
             mapped_cases = []
             operand = "SWITCH_PENDING"
         normalized.append((opcode, operand.strip(), switch_cases))
+        normalized_source_indices.append(source_index)
 
+    # Build branch-target indices after normalization. Removed receiver and
+    # captured-outer loads must not leave stale instruction indices behind.
+    normalized_offset_to_index = {
+        offsets[source_index]: normalized_index
+        for normalized_index, source_index in enumerate(normalized_source_indices)
+    }
     normalized_with_branches = []
     for opcode, operand, raw_cases in normalized:
         if opcode in {"tableswitch", "lookupswitch"}:
