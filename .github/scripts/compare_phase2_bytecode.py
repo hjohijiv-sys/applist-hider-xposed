@@ -238,9 +238,11 @@ def normalized_instructions(method_body, local_slot_delta=0, normalize_extracted
                      or "(Lcom/personal/applisthider/HiderModule;ZLjava/util/Set;Ljava/lang/String;ZZ)V" in operand
                      or "(Lcom/personal/applisthider/HiderModule;ZLjava/lang/String;ZLjava/lang/reflect/Method;Ljava/util/Set;)V" in operand
                      or "(Lcom/personal/applisthider/HiderModule;Ljava/util/Set;)V" in operand
+                     or 'HiderModule$19."<init>":(Lcom/personal/applisthider/HiderModule;)V' in operand
                      or (apply_class_renames
                          and ("(ZLjava/util/Set;Ljava/lang/String;ZZ)V" in operand
-                              or "(Ljava/util/Set;)V" in operand)))):
+                              or "(Ljava/util/Set;)V" in operand
+                              or 'HiderModule$19."<init>":()V' in operand)))):
             # RevokePermission also captures the reflected Method argument.
             if 'HiderModule$8."<init>":' in operand:
                 # Exact KillExtras capture order: isKillUid, name,
