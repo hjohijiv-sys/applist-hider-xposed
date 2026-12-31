@@ -197,6 +197,9 @@ def normalized_instructions(method_body, local_slot_delta=0, normalize_extracted
         # changing pool indices can add padding spaces without changing bytecode.
         if opcode == "invokeinterface":
             operand = re.sub(r",\s+", ", ", operand)
+            # javap pads the operand before its // comment based on the
+            # constant-pool index width; normalize that display-only spacing.
+            operand = re.sub(r"\s+//", " //", operand)
         for helper in set(MOVED) | ACCESS_RELAXED:
             operand = re.sub(
                 r"(?:com/personal/applisthider/(?:HiderModule|AppHibernationHook|UsageStatsHook|RevokePermissionHook|EnableSuspendHiddenHook|UninstallHook|ClearUserDataHook|ArgExtractors|ProcessNames|UidResolution|CallerExemptions)\.)?"
