@@ -4,7 +4,7 @@ import re
 import sys
 from pathlib import Path
 
-INSTANCE_HOOKS = {"hookAppHibernationService", "hookUsageStatsService", "hookRevokePermission", "hookEnableSuspendHidden", "hookUninstall", "hookClearUserData", "hookKillExtras", "hookSharedUidKillProcessFiltering", "hookAppOps"}
+INSTANCE_HOOKS = {"hookAppHibernationService", "hookUsageStatsService", "hookRevokePermission", "hookEnableSuspendHidden", "hookUninstall", "hookClearUserData", "hookKillExtras", "hookSharedUidKillProcessFiltering", "hookAppOps", "hookNetworkPolicyManagerService"}
 
 MOVED = {
     "firstStringArg": "ArgExtractors",
@@ -36,8 +36,9 @@ MOVED = {
     "hookSharedUidKillProcessFiltering": "KillExtrasHook",
     "hookAppOps": "AppOpsHook",
     "hookAppOpsReadDiagnostics": "AppOpsHook",
+    "hookNetworkPolicyManagerService": "NetworkPolicyHook",
 }
-ACCESS_RELAXED = {"getPackageManagerService", "logIsolatedResolveErrorOnce", "getSystemContext", "runAppHibernationFailClosedSelfTestIfRequested", "setEnforcementBlockedResult", "isEnforcementHiddenPackage", "firstHiddenPackageForUid", "maybeInjectFailClosedTest", "extractUninstallPackageName", "notifyUninstallFailure", "notifyClearUserDataFailure", "isUnsupportedKillUidSignatureTestEnabled", "maybeInjectPermissionChangeKillFailClosedTest", "maybeInjectSharedUidKillRegistrationTest", "maybeInjectSharedUidKillCleanupTest", "restoreSharedUidKillDepth", "isSharedUidKillCleanupTestEnabled", "isSharedUidKillFollowupTestEnabled", "isSharedUidKillFilteringActive", "processContainsHiddenPackage", "firstHiddenPackageForKillUid", "decideAppOpsWrite", "logProtectedAppOpsWrite", "hasExpectedSetUidModeSignature", "hasExpectedSetModeSignature", "firstEnforcementHiddenPackageForUid", "resolveAppOpsResetUserIds", "captureAppOpsServiceForReconciliation", "hookAppOpsBootCompleted", "isProtectedAppOpCode", "describeAppOpsMode", "logAppOpsReadTrace", "hookAppOpsReadDiagnostics"} | set(MOVED)
+ACCESS_RELAXED = {"getPackageManagerService", "logIsolatedResolveErrorOnce", "getSystemContext", "runAppHibernationFailClosedSelfTestIfRequested", "setEnforcementBlockedResult", "isEnforcementHiddenPackage", "firstHiddenPackageForUid", "maybeInjectFailClosedTest", "extractUninstallPackageName", "notifyUninstallFailure", "notifyClearUserDataFailure", "isUnsupportedKillUidSignatureTestEnabled", "maybeInjectPermissionChangeKillFailClosedTest", "maybeInjectSharedUidKillRegistrationTest", "maybeInjectSharedUidKillCleanupTest", "restoreSharedUidKillDepth", "isSharedUidKillCleanupTestEnabled", "isSharedUidKillFollowupTestEnabled", "isSharedUidKillFilteringActive", "processContainsHiddenPackage", "firstHiddenPackageForKillUid", "decideAppOpsWrite", "logProtectedAppOpsWrite", "hasExpectedSetUidModeSignature", "hasExpectedSetModeSignature", "firstEnforcementHiddenPackageForUid", "resolveAppOpsResetUserIds", "captureAppOpsServiceForReconciliation", "hookAppOpsBootCompleted", "isProtectedAppOpCode", "describeAppOpsMode", "logAppOpsReadTrace", "hookAppOpsReadDiagnostics", "reconcileHiddenNetworkPolicies", "enforceHiddenNetworkPolicyWrite", "runNetworkPolicyFailClosedSelfTestIfRequested"} | set(MOVED)
 EXPECTED_ADDED = {
     "com.personal.applisthider.ArgExtractors",
     "com.personal.applisthider.ProcessNames",
@@ -51,6 +52,7 @@ EXPECTED_ADDED = {
     "com.personal.applisthider.ClearUserDataHook",
     "com.personal.applisthider.KillExtrasHook",
     "com.personal.applisthider.AppOpsHook",
+    "com.personal.applisthider.NetworkPolicyHook",
 }
 
 
@@ -108,7 +110,8 @@ ACCESS_RELAXED_FIELDS = {
     "loggedSystemUiIdentityError", "loggedUidPackageResolveError",
     "SUSPEND_HIDDEN_PACKAGES_EXTRA", "SHARED_UID_KILL_EXTRA",
     "PREVIOUS_KILL_DEPTH_EXTRA", "SHARED_UID_KILL_REGISTRATION_TEST_EXTRA", "inSharedUidKill",
-    "LOG_ONLY", "appOpsProtectionInitialized",
+    "LOG_ONLY", "appOpsProtectionInitialized", "networkPolicyServiceForReconciliation",
+    "networkPolicyReconciliationRunning", "networkPolicyFailClosedSelfTestRunning",
 }
 
 
@@ -209,7 +212,7 @@ def normalized_instructions(method_body, local_slot_delta=0, normalize_extracted
             operand = re.sub(r"\s+//", " //", operand)
         for helper in set(MOVED) | ACCESS_RELAXED:
             operand = re.sub(
-                r"(?:com/personal/applisthider/(?:HiderModule|AppHibernationHook|UsageStatsHook|RevokePermissionHook|EnableSuspendHiddenHook|UninstallHook|ClearUserDataHook|KillExtrasHook|AppOpsHook|ArgExtractors|ProcessNames|UidResolution|CallerExemptions)\.)?"
+                r"(?:com/personal/applisthider/(?:HiderModule|AppHibernationHook|UsageStatsHook|RevokePermissionHook|EnableSuspendHiddenHook|UninstallHook|ClearUserDataHook|KillExtrasHook|AppOpsHook|NetworkPolicyHook|ArgExtractors|ProcessNames|UidResolution|CallerExemptions)\.)?"
                 + re.escape(helper) + r"(?=:)",
                 "EXTRACTED." + helper,
                 operand,
@@ -382,8 +385,16 @@ class_renames = {
         "com.personal.applisthider.HiderModule$19",
     "com.personal.applisthider.AppOpsHook$4":
         "com.personal.applisthider.HiderModule$20",
+    "com.personal.applisthider.NetworkPolicyHook$1":
+        "com.personal.applisthider.HiderModule$13",
+    "com.personal.applisthider.NetworkPolicyHook$2":
+        "com.personal.applisthider.HiderModule$14",
+    "com.personal.applisthider.NetworkPolicyHook$3":
+        "com.personal.applisthider.HiderModule$15",
+    "com.personal.applisthider.NetworkPolicyHook$4":
+        "com.personal.applisthider.HiderModule$16",
 }
-# Earlier extractions removed baseline $6-$12; AppOps removes $17-$19.
+# Earlier extractions removed baseline $6-$19; AppOps removes $17-$19 and NetworkPolicy removes $13-$16.
 for old_number in range(13, 17):
     class_renames["com.personal.applisthider.HiderModule$" + str(old_number - 7)] = "com.personal.applisthider.HiderModule$" + str(old_number)
 for old_number in range(21, 23):
@@ -427,7 +438,7 @@ for class_name in sorted(baseline):
     if normalized_class_header(before["header"], class_name=class_name) != normalized_class_header(
             after["header"], apply_class_renames=True, class_name=class_name):
         fail("class declaration (modifiers/extends/implements) changed in " + class_name)
-    if class_name in {outer + "$6", outer + "$7", outer + "$8", outer + "$9", outer + "$10", outer + "$11", outer + "$12", outer + "$17", outer + "$18", outer + "$19", outer + "$23", outer + "$24"}:
+    if class_name in {outer + "$6", outer + "$7", outer + "$8", outer + "$9", outer + "$10", outer + "$11", outer + "$12", outer + "$17", outer + "$18", outer + "$19", outer + "$13", outer + "$14", outer + "$15", outer + "$16", outer + "$23", outer + "$24"}:
         before_fields = [field for field in before["fields"] if "this$0" not in field]
         if before_fields != after["fields"]:
             fail("captured-field change in moved anonymous hook " + class_name)
@@ -439,7 +450,7 @@ for class_name in sorted(baseline):
         ]
         if len(before_constructors) != 1 or len(after_constructors) != 1:
             fail("moved anonymous hook constructor inventory changed: " + class_name)
-        if class_name in {outer + "$17", outer + "$18", outer + "$19"}:
+        if class_name in {outer + "$17", outer + "$18", outer + "$19", outer + "$13", outer + "$14", outer + "$15", outer + "$16"}:
             expected_before = before_constructors[0]
             expected_after = after_constructors[0]
             before_parameters = re.search(r"\((.*)\);$", expected_before)
