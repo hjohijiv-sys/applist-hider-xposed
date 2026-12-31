@@ -240,7 +240,7 @@ public class HiderModule implements IXposedHookLoadPackage {
         hookPackageManagerService(lpparam, hidden);
         hookActivityManagerService(lpparam, hidden);
         hookActivityTaskManagerService(lpparam, hidden);
-        hookUninstall(lpparam, hidden);
+        UninstallHook.hookUninstall(lpparam, hidden);
         hookClearUserData(lpparam, hidden);
         hookKillExtras(lpparam, hidden);
         hookAppOps(lpparam, hidden);
@@ -1107,79 +1107,12 @@ public class HiderModule implements IXposedHookLoadPackage {
     // the standard way code inside system_server gets one — instead of null.
     // ---------------------------------------------------------------------
 
-    private void hookUninstall(XC_LoadPackage.LoadPackageParam lpparam, Set<String> hidden) {
-        HookStatusStore.begin("Uninstall");
-        String[] classes = {
-                "com.android.server.pm.PackageManagerService",
-                "com.android.server.pm.PackageInstallerService"
-        };
-        String[] methodNames = {"deletePackageVersioned", "deletePackage", "uninstall"};
-
-        int pmsCount = 0, installerCount = 0;
-        int totalCount = 0;
-        for (String className : classes) {
-            Class<?> cls;
-            try {
-                cls = XposedHelpers.findClass(className, lpparam.classLoader);
-            } catch (Throwable t) {
-                XposedBridge.log(TAG + " uninstall: class not found: " + className);
-                continue;
-            }
-
-            int count = 0;
-            for (Method method : cls.getDeclaredMethods()) {
-                boolean match = false;
-                for (String name : methodNames) {
-                    if (name.equals(method.getName())) { match = true; break; }
-                }
-                if (!match) continue;
-
-                XposedBridge.hookMethod(method, new XC_MethodHook() {
-                    @Override
-                    protected void beforeHookedMethod(MethodHookParam param) {
-                        try {
-                                                        maybeInjectFailClosedTest(param);
-                            String packageName = extractUninstallPackageName(param.args);
-                            if (packageName == null || !isEnforcementHiddenPackage(packageName, hidden)) return;
-                            // Section 9.1: no caller exemption, including root.
-                            XposedBridge.log(TAG + " blocked uninstall of " + packageName
-                                    + " via " + param.method.getName()
-                                    + " from uid=" + Binder.getCallingUid());
-                            // Stop the framework operation before notifying observers.
-                            param.setResult(null);
-                            notifyUninstallFailure(param.args, packageName);
-                        } catch (Throwable t) {
-                            XposedBridge.log(TAG + " " + param.method.getName()
-                                    + " uninstall enforcement check failed; blocking: " + t);
-                            setEnforcementBlockedResult(param);
-                            String failedPackage = extractUninstallPackageName(param.args);
-                            if (failedPackage != null) {
-                                notifyUninstallFailure(param.args, failedPackage);
-                            }
-                        }
-                    }
-                });
-                count++;
-                if ("com.android.server.pm.PackageManagerService".equals(className)) pmsCount++;
-                if ("com.android.server.pm.PackageInstallerService".equals(className)) installerCount++;
-            }
-            XposedBridge.log(TAG + " " + className + " uninstall hooks: " + count);
-            totalCount += count;
-        }
-        HookStatusStore.record("Uninstall", pmsCount > 0 && installerCount > 0,
-                "PackageManagerService=" + pmsCount
-                        + ", PackageInstallerService=" + installerCount);
-        if (totalCount == 0) {
-            XposedBridge.log(TAG + " WARNING: no uninstall method found to hook");
-        }
-    }
-
     /**
      * Pulls the package name out of whichever overload fired: a
      * VersionedPackage argument (deletePackageVersioned/uninstall), or a
      * plain String package name (legacy deletePackage).
      */
-    private static String extractUninstallPackageName(Object[] args) {
+    static String extractUninstallPackageName(Object[] args) {
         for (Object arg : args) {
             if (arg instanceof VersionedPackage) {
                 return ((VersionedPackage) arg).getPackageName();
@@ -1205,7 +1138,7 @@ public class HiderModule implements IXposedHookLoadPackage {
      * Both are attempted; a failure in either is logged (not swallowed), so
      * a silent shape mismatch shows up in logcat instead of just hanging.
      */
-    private static void notifyUninstallFailure(Object[] args, String packageName) {
+    static void notifyUninstallFailure(Object[] args, String packageName) {
         boolean sawObserverLike = false;
         for (Object arg : args) {
             if (arg == null) continue;
