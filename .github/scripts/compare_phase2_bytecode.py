@@ -231,7 +231,8 @@ def normalized_instructions(method_body, local_slot_delta=0, normalize_extracted
                 captured_method = "Ljava/lang/reflect/Method;" in operand
                 captured_loads = [("aload", "2"), ("aload", "17")] if captured_method else [("aload", "2")]
             if apply_class_renames:
-                if len(normalized) < len(captured_loads) or normalized[-len(captured_loads):] != captured_loads:
+                if (len(normalized) < len(captured_loads)
+                        or [(entry[0], entry[1]) for entry in normalized[-len(captured_loads):]] != captured_loads):
                     fail("unexpected extracted anonymous constructor argument sequence")
             else:
                 outer_index = len(normalized) - len(captured_loads) - 1
