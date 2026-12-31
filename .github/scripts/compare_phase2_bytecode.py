@@ -394,14 +394,14 @@ class_renames = {
     "com.personal.applisthider.NetworkPolicyHook$4":
         "com.personal.applisthider.HiderModule$16",
 }
-# Earlier extractions removed baseline $6-$19; AppOps removes $17-$19 and NetworkPolicy removes $13-$16.
-for old_number in range(13, 17):
-    class_renames["com.personal.applisthider.HiderModule$" + str(old_number - 7)] = "com.personal.applisthider.HiderModule$" + str(old_number)
-for old_number in range(21, 23):
-    class_renames["com.personal.applisthider.HiderModule$" + str(old_number - 11)] = "com.personal.applisthider.HiderModule$" + str(old_number)
-# Candidate $12-$15 resume baseline identities $25-$28.
-for old_number in range(25, 29):
-    class_renames["com.personal.applisthider.HiderModule$" + str(old_number - 13)] = "com.personal.applisthider.HiderModule$" + str(old_number)
+# Remaining anonymous classes retain their baseline identities after extraction.
+# $6/$7 are the FileObserver and no-capture callback ($21/$22); the final
+# four callbacks in HiderModule are baseline $25-$28. NetworkPolicy's four
+# callbacks are mapped explicitly above to baseline $13-$16.
+for current_number, baseline_number in ((6, 21), (7, 22), (8, 25), (9, 26), (10, 27), (11, 28)):
+    class_renames[
+        "com.personal.applisthider.HiderModule$" + str(current_number)
+    ] = "com.personal.applisthider.HiderModule$" + str(baseline_number)
 # Keep the manually maintained policy internally consistent. This makes an
 # incomplete MOVED/EXPECTED_ADDED update fail closed instead of silently passing.
 expected_helper_classes = {
