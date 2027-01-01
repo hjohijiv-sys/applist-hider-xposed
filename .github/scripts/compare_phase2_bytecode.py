@@ -4,7 +4,7 @@ import re
 import sys
 from pathlib import Path
 
-INSTANCE_HOOKS = {"hookAppHibernationService", "hookUsageStatsService", "hookRevokePermission", "hookEnableSuspendHidden", "hookUninstall", "hookClearUserData", "hookKillExtras", "hookSharedUidKillProcessFiltering", "hookAppOps", "hookNetworkPolicyManagerService", "hookActivityManagerService"}
+INSTANCE_HOOKS = {"hookAppHibernationService", "hookUsageStatsService", "hookRevokePermission", "hookEnableSuspendHidden", "hookUninstall", "hookClearUserData", "hookKillExtras", "hookSharedUidKillProcessFiltering", "hookAppOps", "hookNetworkPolicyManagerService", "hookActivityManagerService", "hookActivityTaskManagerService", "filterRecentTasksResult"}
 
 MOVED = {
     "firstStringArg": "ArgExtractors",
@@ -38,6 +38,9 @@ MOVED = {
     "hookAppOpsReadDiagnostics": "AppOpsHook",
     "hookNetworkPolicyManagerService": "NetworkPolicyHook",
     "hookActivityManagerService": "ActivityManagerHook",
+    "hookActivityTaskManagerService": "ActivityTaskManagerHook",
+    "hiddenPackageOfTask": "ActivityTaskManagerHook",
+    "filterRecentTasksResult": "ActivityTaskManagerHook",
 }
 ACCESS_RELAXED = {"getPackageManagerService", "logIsolatedResolveErrorOnce", "getSystemContext", "runAppHibernationFailClosedSelfTestIfRequested", "setEnforcementBlockedResult", "resolveCrashTargetProcess", "isEnforcementHiddenPackage", "firstHiddenPackageForUid", "maybeInjectFailClosedTest", "extractUninstallPackageName", "notifyUninstallFailure", "notifyClearUserDataFailure", "isUnsupportedKillUidSignatureTestEnabled", "maybeInjectPermissionChangeKillFailClosedTest", "maybeInjectSharedUidKillRegistrationTest", "maybeInjectSharedUidKillCleanupTest", "restoreSharedUidKillDepth", "isSharedUidKillCleanupTestEnabled", "isSharedUidKillFollowupTestEnabled", "isSharedUidKillFilteringActive", "processContainsHiddenPackage", "firstHiddenPackageForKillUid", "decideAppOpsWrite", "logProtectedAppOpsWrite", "hasExpectedSetUidModeSignature", "hasExpectedSetModeSignature", "firstEnforcementHiddenPackageForUid", "resolveAppOpsResetUserIds", "captureAppOpsServiceForReconciliation", "hookAppOpsBootCompleted", "isProtectedAppOpCode", "describeAppOpsMode", "logAppOpsReadTrace", "hookAppOpsReadDiagnostics", "reconcileHiddenNetworkPolicies", "enforceHiddenNetworkPolicyWrite", "runNetworkPolicyFailClosedSelfTestIfRequested"} | set(MOVED)
 EXPECTED_ADDED = {
@@ -55,6 +58,7 @@ EXPECTED_ADDED = {
     "com.personal.applisthider.AppOpsHook",
     "com.personal.applisthider.NetworkPolicyHook",
     "com.personal.applisthider.ActivityManagerHook",
+    "com.personal.applisthider.ActivityTaskManagerHook",
 }
 
 
@@ -434,16 +438,18 @@ class_renames = {
         "com.personal.applisthider.HiderModule$16",
     "com.personal.applisthider.ActivityManagerHook$1":
         "com.personal.applisthider.HiderModule$4",
+    "com.personal.applisthider.ActivityTaskManagerHook$1":
+        "com.personal.applisthider.HiderModule$5",
 }
 # Remaining anonymous classes retain their baseline identities after extraction.
-# ActivityManagerHook extraction removes baseline $4, shifting the remaining
-# HiderModule anonymous classes down by one: candidate $4 is baseline $5,
-# candidate $5/$6 are baseline $21/$22, and candidate $7-$10 are baseline
-# $25-$28. NetworkPolicy's callbacks are mapped explicitly above to $13-$16.
+# ActivityManagerHook and ActivityTaskManagerHook remove baseline $4/$5.
+# The remaining HiderModule anonymous classes shift down: candidate $4 is
+# baseline $21, candidate $5 is baseline $22, and candidate $6-$9 are $25-$28.
+# NetworkPolicy callbacks remain mapped explicitly above to $13-$16.
 class_renames[
     "com.personal.applisthider.HiderModule$4"
-] = "com.personal.applisthider.HiderModule$5"
-for current_number, baseline_number in ((5, 21), (6, 22), (7, 25), (8, 26), (9, 27), (10, 28)):
+] = "com.personal.applisthider.HiderModule$21"
+for current_number, baseline_number in ((5, 22), (6, 25), (7, 26), (8, 27), (9, 28)):
     class_renames[
         "com.personal.applisthider.HiderModule$" + str(current_number)
     ] = "com.personal.applisthider.HiderModule$" + str(baseline_number)
