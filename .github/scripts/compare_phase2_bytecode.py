@@ -89,7 +89,7 @@ def parse_dump(path):
             is_method = bool(
                 not re.match(r"^\s*\d+:", line)
                 and (
-                    re.match(r"^\s{2,}.*\([^;]*\);\s*$", line)
+                    re.match(r"^\s{2,}.*\([^;]*\)(?:\s+throws\s+[^;]+)?;\s*$", line)
                     or re.match(r"^\s{2,}static \{\};\s*$", line)
                 )
             )
