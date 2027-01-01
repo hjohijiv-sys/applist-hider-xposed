@@ -108,6 +108,15 @@ def parse_dump(path):
         }
     return classes
 
+MOVED_CONSTANT_FIELDS = {
+    "PARCELED_LIST_SLICE": {
+        "source": "com.personal.applisthider.HiderModule",
+        "destination": "com.personal.applisthider.ActivityTaskManagerHook",
+        "declaration": 'private static final java.lang.String PARCELED_LIST_SLICE = "android.content.pm.ParceledListSlice";',
+    },
+}
+
+
 ACCESS_RELAXED_FIELDS = {
     "TAG", "PER_USER_RANGE", "SYSTEM_APP_ID", "ISOLATED_APP_ID_MIN",
     "ISOLATED_APP_ID_MAX", "SETTINGS_PACKAGE", "SYSTEMUI_PACKAGE",
@@ -118,8 +127,42 @@ ACCESS_RELAXED_FIELDS = {
     "PREVIOUS_KILL_DEPTH_EXTRA", "SHARED_UID_KILL_REGISTRATION_TEST_EXTRA", "inSharedUidKill",
     "LOG_ONLY", "appOpsProtectionInitialized", "networkPolicyServiceForReconciliation",
     "networkPolicyReconciliationRunning", "networkPolicyFailClosedSelfTestRunning",
-    "PARCELED_LIST_SLICE",
 }
+
+
+def field_name(line):
+    match = re.search(r"\b([A-Za-z_$][\w$]*)\s*(?:=.*)?;$", line)
+    return match.group(1) if match else None
+
+
+def validate_moved_constant_fields(baseline, candidate):
+    for name, spec in MOVED_CONSTANT_FIELDS.items():
+        source_before = [
+            line for line in baseline[spec["source"]]["fields"]
+            if field_name(line) == name
+        ]
+        source_after = [
+            line for line in candidate[spec["source"]]["fields"]
+            if field_name(line) == name
+        ]
+        destination_after = [
+            line for line in candidate[spec["destination"]]["fields"]
+            if field_name(line) == name
+        ]
+        if source_before != [spec["declaration"]]:
+            fail(f"baseline moved constant inventory/value changed: {name}: {source_before}")
+        if source_after:
+            fail(f"moved constant remains in source class: {name}")
+        if destination_after != [spec["declaration"]]:
+            fail(f"moved constant declaration/value changed in destination: {name}: {destination_after}")
+        occurrences = [
+            class_name
+            for class_name, data in candidate.items()
+            for line in data["fields"]
+            if field_name(line) == name
+        ]
+        if occurrences != [spec["destination"]]:
+            fail(f"moved constant must exist exactly once in destination: {name}: {occurrences}")
 
 
 def normalize_field(line):
@@ -224,9 +267,10 @@ def normalized_instructions(method_body, local_slot_delta=0, normalize_extracted
                 "EXTRACTED." + helper,
                 operand,
             )
-        for field in ACCESS_RELAXED_FIELDS:
+        for field in ACCESS_RELAXED_FIELDS | set(MOVED_CONSTANT_FIELDS):
             operand = re.sub(
-                r"com/personal/applisthider/HiderModule\." + re.escape(field) + r"(?=:)",
+                r"com/personal/applisthider/(?:HiderModule|ActivityTaskManagerHook)\."
+                + re.escape(field) + r"(?=:)",
                 field,
                 operand,
             )
@@ -485,6 +529,7 @@ if set(baseline) - set(candidate):
     fail(f"removed classes: {sorted(set(baseline) - set(candidate))}")
 
 outer = "com.personal.applisthider.HiderModule"
+validate_moved_constant_fields(baseline, candidate)
 for class_name in sorted(baseline):
     before, after = baseline[class_name], candidate[class_name]
     if normalized_class_header(before["header"], class_name=class_name) != normalized_class_header(
@@ -546,7 +591,15 @@ for class_name in sorted(baseline):
                     after_methods[signature], apply_class_renames=True):
                 fail("moved anonymous hook method body changed in " + class_name + ": " + signature)
         continue
-    if before["fields"] != after["fields"]:
+    before_fields = [
+        field for field in before["fields"]
+        if field_name(field) not in MOVED_CONSTANT_FIELDS
+    ]
+    after_fields = [
+        field for field in after["fields"]
+        if field_name(field) not in MOVED_CONSTANT_FIELDS
+    ]
+    if before_fields != after_fields:
         fail(f"field/class declaration change in {class_name}")
     before_methods = {normalized_signature(sig): body for sig, body in before["methods"].items()}
     after_methods = {normalized_signature(sig, apply_class_renames=True): body for sig, body in after["methods"].items()}
@@ -621,8 +674,16 @@ for helper, owner in MOVED.items():
         )
 
 for class_name in EXPECTED_ADDED:
-    if candidate[class_name]["fields"]:
-        fail(f"new helper class has fields/state: {class_name}: {candidate[class_name]['fields']}")
+    allowed_fields = [
+        spec["declaration"]
+        for spec in MOVED_CONSTANT_FIELDS.values()
+        if spec["destination"] == class_name
+    ]
+    if candidate[class_name]["fields"] != allowed_fields:
+        fail(
+            f"new helper class has unexpected fields/state: {class_name}: "
+            f"{candidate[class_name]['fields']}; allowed={allowed_fields}"
+        )
     simple_name = class_name.rsplit(".", 1)[1]
     expected_names = {helper for helper, owner in MOVED.items() if owner == simple_name} | {simple_name}
     actual_names = {method_name(signature) for signature in candidate[class_name]["methods"]}
