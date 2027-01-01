@@ -436,10 +436,14 @@ class_renames = {
         "com.personal.applisthider.HiderModule$4",
 }
 # Remaining anonymous classes retain their baseline identities after extraction.
-# $6/$7 are the FileObserver and no-capture callback ($21/$22); the final
-# four callbacks in HiderModule are baseline $25-$28. NetworkPolicy's four
-# callbacks are mapped explicitly above to baseline $13-$16.
-for current_number, baseline_number in ((6, 21), (7, 22), (8, 25), (9, 26), (10, 27), (11, 28)):
+# ActivityManagerHook extraction removes baseline $4, shifting the remaining
+# HiderModule anonymous classes down by one: candidate $4 is baseline $5,
+# candidate $5/$6 are baseline $21/$22, and candidate $7-$10 are baseline
+# $25-$28. NetworkPolicy's callbacks are mapped explicitly above to $13-$16.
+class_renames[
+    "com.personal.applisthider.HiderModule$4"
+] = "com.personal.applisthider.HiderModule$5"
+for current_number, baseline_number in ((5, 21), (6, 22), (7, 25), (8, 26), (9, 27), (10, 28)):
     class_renames[
         "com.personal.applisthider.HiderModule$" + str(current_number)
     ] = "com.personal.applisthider.HiderModule$" + str(baseline_number)
