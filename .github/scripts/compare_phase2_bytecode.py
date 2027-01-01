@@ -305,17 +305,19 @@ def normalized_instructions(method_body, local_slot_delta=0, normalize_extracted
                     fail("invalid parameter type in extracted hook descriptor")
                 argument_count += 1
             if "EXTRACTED.filterRecentTasksResult:" in operand:
-                # The anonymous callback invokes the former instance method on
-                # its captured HiderModule (aload_0; getfield this$0), so the
-                # receiver is a two-instruction expression rather than aload_0.
-                receiver_index = len(normalized) - argument_count - 2
-                if (receiver_index < 0
-                        or normalized[receiver_index][:2] != ("aload", "0")
-                        or normalized[receiver_index + 1][0] != "getfield"
-                        or "this$0:" not in normalized[receiver_index + 1][1]):
-                    fail("expected captured HiderModule receiver before filterRecentTasksResult")
-                del normalized[receiver_index:receiver_index + 2]
-                del normalized_source_indices[receiver_index:receiver_index + 2]
+                # The baseline callback invokes the instance method through its
+                # captured HiderModule (aload_0; getfield this$0). Extraction
+                # removes that capture, so the candidate static call has no
+                # receiver expression to remove.
+                if not apply_class_renames:
+                    receiver_index = len(normalized) - argument_count - 2
+                    if (receiver_index < 0
+                            or normalized[receiver_index][:2] != ("aload", "0")
+                            or normalized[receiver_index + 1][0] != "getfield"
+                            or "this$0:" not in normalized[receiver_index + 1][1]):
+                        fail("expected captured HiderModule receiver in baseline filterRecentTasksResult")
+                    del normalized[receiver_index:receiver_index + 2]
+                    del normalized_source_indices[receiver_index:receiver_index + 2]
             else:
                 receiver_index = len(normalized) - argument_count - 1
                 if receiver_index < 0 or normalized[receiver_index][:2] != ("aload", "0"):
