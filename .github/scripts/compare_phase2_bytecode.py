@@ -5,6 +5,7 @@ import sys
 from pathlib import Path
 
 INSTANCE_HOOKS = {"hookAppHibernationService", "hookUsageStatsService", "hookRevokePermission", "hookEnableSuspendHidden", "hookUninstall", "hookClearUserData", "hookKillExtras", "hookSharedUidKillProcessFiltering", "hookAppOps", "hookNetworkPolicyManagerService", "hookActivityManagerService", "hookActivityTaskManagerService", "filterRecentTasksResult", "filterListResult", "hookListMethods", "hookLookupMethods", "hookResolveInfoMethods", "hookPackagesForUidMethods"}
+INSTANCE_TO_STATIC_HELPERS = {"hookListMethods", "filterListResult", "filteredCopy", "getInfoPackageName", "hookLookupMethods", "hookResolveInfoMethods", "hookPackagesForUidMethods", "filterPackageNamesForUid"}
 
 MOVED = {
     "firstStringArg": "ArgExtractors",
@@ -287,7 +288,7 @@ def normalized_instructions(method_body, local_slot_delta=0, normalize_extracted
             operand = replace_class_names_once(operand)
         if opcode == "invokevirtual" and any(
                 "EXTRACTED." + helper + ":" in operand
-                for helper in {"filteredCopy", "filterPackageNamesForUid"}
+                for helper in INSTANCE_TO_STATIC_HELPERS
         ):
             # These extracted support methods are static. Their baseline
             # anonymous callbacks invoked them through captured this$0.
@@ -724,7 +725,7 @@ for helper, owner in MOVED.items():
         fail(f"expected exactly one moved method {helper}")
     # Extracted hook methods were instance methods and become static; the phase
     # 2/3 support helpers were already static and retain their local slots.
-    local_slot_delta = 1 if helper in INSTANCE_HOOKS else 0
+    local_slot_delta = 1 if helper in (INSTANCE_HOOKS | INSTANCE_TO_STATIC_HELPERS) else 0
     before_normalized = normalized_instructions(
         old_matches[0],
         normalize_extracted_hook_constructor=(helper in INSTANCE_HOOKS),
