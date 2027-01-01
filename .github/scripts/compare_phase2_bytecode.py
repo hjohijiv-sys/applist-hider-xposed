@@ -4,7 +4,7 @@ import re
 import sys
 from pathlib import Path
 
-INSTANCE_HOOKS = {"hookAppHibernationService", "hookUsageStatsService", "hookRevokePermission", "hookEnableSuspendHidden", "hookUninstall", "hookClearUserData", "hookKillExtras", "hookSharedUidKillProcessFiltering", "hookAppOps", "hookNetworkPolicyManagerService", "hookActivityManagerService", "hookActivityTaskManagerService", "filterRecentTasksResult", "hookListMethods", "hookLookupMethods", "hookResolveInfoMethods", "hookPackagesForUidMethods"}
+INSTANCE_HOOKS = {"hookAppHibernationService", "hookUsageStatsService", "hookRevokePermission", "hookEnableSuspendHidden", "hookUninstall", "hookClearUserData", "hookKillExtras", "hookSharedUidKillProcessFiltering", "hookAppOps", "hookNetworkPolicyManagerService", "hookActivityManagerService", "hookActivityTaskManagerService", "filterRecentTasksResult", "filterListResult", "hookListMethods", "hookLookupMethods", "hookResolveInfoMethods", "hookPackagesForUidMethods"}
 
 MOVED = {
     "firstStringArg": "ArgExtractors",
@@ -313,11 +313,11 @@ def normalized_instructions(method_body, local_slot_delta=0, normalize_extracted
                 else:
                     fail("invalid parameter type in extracted hook descriptor")
                 argument_count += 1
-            if "EXTRACTED.filterRecentTasksResult:" in operand:
-                # The baseline callback invokes the instance method through its
-                # captured HiderModule (aload_0; getfield this$0). Extraction
-                # removes that capture, so the candidate static call has no
-                # receiver expression to remove.
+            if ("EXTRACTED.filterRecentTasksResult:" in operand
+                    or "EXTRACTED.filterListResult:" in operand):
+                # These baseline callbacks invoke extracted instance methods
+                # through their captured HiderModule (aload_0; getfield this$0).
+                # The candidate static calls have no receiver expression.
                 if not apply_class_renames:
                     # The captured outer receiver is loaded before the
                     # callback arguments are assembled; those arguments may
