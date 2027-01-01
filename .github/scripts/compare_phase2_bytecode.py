@@ -298,10 +298,26 @@ def normalized_instructions(method_body, local_slot_delta=0, normalize_extracted
                  and "this$0:" in normalized[index + 1][1]),
                 None,
             )
-            if receiver_index is None:
-                fail("expected captured HiderModule receiver before extracted static helper")
-            del normalized[receiver_index:receiver_index + 2]
-            del normalized_source_indices[receiver_index:receiver_index + 2]
+            if receiver_index is not None:
+                # Anonymous callbacks load their captured outer instance via
+                # aload_0; getfield this$0. Remove both instructions.
+                del normalized[receiver_index:receiver_index + 2]
+                del normalized_source_indices[receiver_index:receiver_index + 2]
+            else:
+                # Calls originating inside HiderModule itself (not an
+                # anonymous callback) use the method's own receiver directly.
+                # The extracted helper is static, so remove that standalone
+                # receiver load as well. This is the filterListResult ->
+                # filteredCopy path.
+                receiver_index = next(
+                    (index for index in range(len(normalized) - 1, -1, -1)
+                     if normalized[index][:2] == ("aload", "0")),
+                    None,
+                )
+                if receiver_index is None:
+                    fail("expected HiderModule receiver before extracted static helper")
+                normalized.pop(receiver_index)
+                normalized_source_indices.pop(receiver_index)
             opcode = "invokestatic"
         if opcode == "invokevirtual" and any(
                 "EXTRACTED." + helper + ":" in operand
