@@ -287,6 +287,24 @@ def normalized_instructions(method_body, local_slot_delta=0, normalize_extracted
             operand = replace_class_names_once(operand)
         if opcode == "invokevirtual" and any(
                 "EXTRACTED." + helper + ":" in operand
+                for helper in {"filteredCopy", "filterPackageNamesForUid"}
+        ):
+            # These extracted support methods are static. Their baseline
+            # anonymous callbacks invoked them through captured this$0.
+            receiver_index = next(
+                (index for index in range(len(normalized) - 1)
+                 if normalized[index][:2] == ("aload", "0")
+                 and normalized[index + 1][0] == "getfield"
+                 and "this$0:" in normalized[index + 1][1]),
+                None,
+            )
+            if receiver_index is None:
+                fail("expected captured HiderModule receiver before extracted static helper")
+            del normalized[receiver_index:receiver_index + 2]
+            del normalized_source_indices[receiver_index:receiver_index + 2]
+            opcode = "invokestatic"
+        if opcode == "invokevirtual" and any(
+                "EXTRACTED." + helper + ":" in operand
                 for helper in INSTANCE_HOOKS
         ):
             # The receiver precedes the method arguments on the operand stack.
