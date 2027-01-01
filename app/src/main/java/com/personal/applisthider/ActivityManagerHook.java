@@ -55,7 +55,7 @@ final class ActivityManagerHook {
                                 // The list must be authoritative before deciding
                                 // that a crash target is safe.
                                 if (!HiddenListStore.isAvailable()) {
-                                    XposedBridge.log(TAG + " blocked crashApplicationWithType: "
+                                    XposedBridge.log(HiderModule.TAG + " blocked crashApplicationWithType: "
                                             + "hidden list unavailable; fail-closed");
                                     param.setResult(null);
                                     return;
@@ -65,14 +65,14 @@ final class ActivityManagerHook {
                                 int initialPid = (Integer) param.args[1];
                                 String packageName = (String) param.args[2];
                                 int userId = (Integer) param.args[3];
-                                Object process = resolveCrashTargetProcess(
+                                Object process = HiderModule.resolveCrashTargetProcess(
                                         param.thisObject, uid, initialPid, packageName, userId);
                                 // No selected process means Android's original
                                 // implementation would also do nothing.
                                 if (process == null) return;
 
-                                if (processContainsHiddenPackage(process, hidden)) {
-                                    XposedBridge.log(TAG + " blocked crashApplicationWithType"
+                                if (HiderModule.processContainsHiddenPackage(process, hidden)) {
+                                    XposedBridge.log(HiderModule.TAG + " blocked crashApplicationWithType"
                                             + " for hidden process " + process
                                             + " (uid=" + uid + ", pid=" + initialPid
                                             + ", package=" + packageName + ", user=" + userId
@@ -84,17 +84,17 @@ final class ActivityManagerHook {
 
                             String targetPackage = (String) param.args[0];
                             if (targetPackage == null) return;
-                            maybeInjectFailClosedTest(param);
-                            if (!isEnforcementHiddenPackage(targetPackage, hidden)) return;
+                            HiderModule.maybeInjectFailClosedTest(param);
+                            if (!HiderModule.isEnforcementHiddenPackage(targetPackage, hidden)) return;
 
-                            XposedBridge.log(TAG + " blocked " + param.method.getName()
+                            XposedBridge.log(HiderModule.TAG + " blocked " + param.method.getName()
                                     + " of " + targetPackage
                                     + " from uid=" + Binder.getCallingUid());
                             param.setResult(null);
                         } catch (Throwable t) {
-                            XposedBridge.log(TAG + " " + param.method.getName()
+                            XposedBridge.log(HiderModule.TAG + " " + param.method.getName()
                                     + " enforcement check failed; blocking (fail-closed): " + t);
-                            setEnforcementBlockedResult(param);
+                            HiderModule.setEnforcementBlockedResult(param);
                         }
                     }
                 });
@@ -108,9 +108,9 @@ final class ActivityManagerHook {
                     "forceStopPackage=" + forceStopCount
                             + ", killBackgroundProcesses=" + killBackgroundCount
                             + ", crashApplicationWithType=" + crashCount);
-            XposedBridge.log(TAG + " ActivityManagerService hooks: stop/kill/crash=" + count);
+            XposedBridge.log(HiderModule.TAG + " ActivityManagerService hooks: stop/kill/crash=" + count);
             if (count == 0 || crashCount == 0) {
-                XposedBridge.log(TAG
+                XposedBridge.log(HiderModule.TAG
                         + " WARNING: one or more ActivityManagerService hooks not found"
                         + " (forceStop=" + forceStopCount
                         + ", killBackground=" + killBackgroundCount
@@ -119,7 +119,7 @@ final class ActivityManagerHook {
         } catch (Throwable t) {
             HookStatusStore.record("ActivityManagerService", false,
                     "installation error: " + t.getClass().getSimpleName());
-            XposedBridge.log(TAG + " failed to hook ActivityManagerService: " + t);
+            XposedBridge.log(HiderModule.TAG + " failed to hook ActivityManagerService: " + t);
         }
     }
 
