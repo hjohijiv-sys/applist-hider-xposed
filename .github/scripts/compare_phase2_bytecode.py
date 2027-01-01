@@ -4,7 +4,7 @@ import re
 import sys
 from pathlib import Path
 
-INSTANCE_HOOKS = {"hookAppHibernationService", "hookUsageStatsService", "hookRevokePermission", "hookEnableSuspendHidden", "hookUninstall", "hookClearUserData", "hookKillExtras", "hookSharedUidKillProcessFiltering", "hookAppOps", "hookNetworkPolicyManagerService"}
+INSTANCE_HOOKS = {"hookAppHibernationService", "hookUsageStatsService", "hookRevokePermission", "hookEnableSuspendHidden", "hookUninstall", "hookClearUserData", "hookKillExtras", "hookSharedUidKillProcessFiltering", "hookAppOps", "hookNetworkPolicyManagerService", "hookActivityManagerService"}
 
 MOVED = {
     "firstStringArg": "ArgExtractors",
@@ -37,8 +37,9 @@ MOVED = {
     "hookAppOps": "AppOpsHook",
     "hookAppOpsReadDiagnostics": "AppOpsHook",
     "hookNetworkPolicyManagerService": "NetworkPolicyHook",
+    "hookActivityManagerService": "ActivityManagerHook",
 }
-ACCESS_RELAXED = {"getPackageManagerService", "logIsolatedResolveErrorOnce", "getSystemContext", "runAppHibernationFailClosedSelfTestIfRequested", "setEnforcementBlockedResult", "isEnforcementHiddenPackage", "firstHiddenPackageForUid", "maybeInjectFailClosedTest", "extractUninstallPackageName", "notifyUninstallFailure", "notifyClearUserDataFailure", "isUnsupportedKillUidSignatureTestEnabled", "maybeInjectPermissionChangeKillFailClosedTest", "maybeInjectSharedUidKillRegistrationTest", "maybeInjectSharedUidKillCleanupTest", "restoreSharedUidKillDepth", "isSharedUidKillCleanupTestEnabled", "isSharedUidKillFollowupTestEnabled", "isSharedUidKillFilteringActive", "processContainsHiddenPackage", "firstHiddenPackageForKillUid", "decideAppOpsWrite", "logProtectedAppOpsWrite", "hasExpectedSetUidModeSignature", "hasExpectedSetModeSignature", "firstEnforcementHiddenPackageForUid", "resolveAppOpsResetUserIds", "captureAppOpsServiceForReconciliation", "hookAppOpsBootCompleted", "isProtectedAppOpCode", "describeAppOpsMode", "logAppOpsReadTrace", "hookAppOpsReadDiagnostics", "reconcileHiddenNetworkPolicies", "enforceHiddenNetworkPolicyWrite", "runNetworkPolicyFailClosedSelfTestIfRequested"} | set(MOVED)
+ACCESS_RELAXED = {"getPackageManagerService", "logIsolatedResolveErrorOnce", "getSystemContext", "runAppHibernationFailClosedSelfTestIfRequested", "setEnforcementBlockedResult", "resolveCrashTargetProcess", "isEnforcementHiddenPackage", "firstHiddenPackageForUid", "maybeInjectFailClosedTest", "extractUninstallPackageName", "notifyUninstallFailure", "notifyClearUserDataFailure", "isUnsupportedKillUidSignatureTestEnabled", "maybeInjectPermissionChangeKillFailClosedTest", "maybeInjectSharedUidKillRegistrationTest", "maybeInjectSharedUidKillCleanupTest", "restoreSharedUidKillDepth", "isSharedUidKillCleanupTestEnabled", "isSharedUidKillFollowupTestEnabled", "isSharedUidKillFilteringActive", "processContainsHiddenPackage", "firstHiddenPackageForKillUid", "decideAppOpsWrite", "logProtectedAppOpsWrite", "hasExpectedSetUidModeSignature", "hasExpectedSetModeSignature", "firstEnforcementHiddenPackageForUid", "resolveAppOpsResetUserIds", "captureAppOpsServiceForReconciliation", "hookAppOpsBootCompleted", "isProtectedAppOpCode", "describeAppOpsMode", "logAppOpsReadTrace", "hookAppOpsReadDiagnostics", "reconcileHiddenNetworkPolicies", "enforceHiddenNetworkPolicyWrite", "runNetworkPolicyFailClosedSelfTestIfRequested"} | set(MOVED)
 EXPECTED_ADDED = {
     "com.personal.applisthider.ArgExtractors",
     "com.personal.applisthider.ProcessNames",
@@ -53,6 +54,7 @@ EXPECTED_ADDED = {
     "com.personal.applisthider.KillExtrasHook",
     "com.personal.applisthider.AppOpsHook",
     "com.personal.applisthider.NetworkPolicyHook",
+    "com.personal.applisthider.ActivityManagerHook",
 }
 
 
@@ -260,11 +262,12 @@ def normalized_instructions(method_body, local_slot_delta=0, normalize_extracted
             normalized_source_indices.pop(receiver_index)
             opcode = "invokestatic"
         if (normalize_extracted_hook_constructor and opcode == "invokespecial"
-                and re.search(r'HiderModule\$(?:6|7|8|9|10|11|12|13|14|15|16|17|18|19|23|24)\."<init>":', operand)
+                and re.search(r'HiderModule\$(?:4|6|7|8|9|10|11|12|13|14|15|16|17|18|19|23|24)\."<init>":', operand)
                 and ("(Lcom/personal/applisthider/HiderModule;Ljava/util/Set;" in operand
                      or "(Lcom/personal/applisthider/HiderModule;ZLjava/util/Set;Ljava/lang/String;ZZ)V" in operand
                      or "(Lcom/personal/applisthider/HiderModule;ZLjava/lang/String;ZLjava/lang/reflect/Method;Ljava/util/Set;)V" in operand
                      or "(Lcom/personal/applisthider/HiderModule;Ljava/util/Set;)V" in operand
+                     or "(Lcom/personal/applisthider/HiderModule;ZLjava/util/Set;)V" in operand
                      or re.search(
                          r'HiderModule\$(?:13|14|15|16)\."<init>":\(Lcom/personal/applisthider/HiderModule;\)V',
                          operand,
@@ -272,6 +275,7 @@ def normalized_instructions(method_body, local_slot_delta=0, normalize_extracted
                      or 'HiderModule$19."<init>":(Lcom/personal/applisthider/HiderModule;)V' in operand
                      or (apply_class_renames
                          and ("(ZLjava/util/Set;Ljava/lang/String;ZZ)V" in operand
+                              or "(ZLjava/util/Set;)V" in operand
                               or "(Ljava/util/Set;)V" in operand
                               or 'HiderModule$19."<init>":()V' in operand)))):
             # RevokePermission also captures the reflected Method argument.
@@ -280,6 +284,9 @@ def normalized_instructions(method_body, local_slot_delta=0, normalize_extracted
                 # supported signature, reflected Method, hidden set.
                 captured_loads = [("iload", "14"), ("aload", "13"), ("iload", "17"),
                                   ("aload", "12"), ("aload", "2")]
+            elif 'HiderModule$4."<init>":' in operand:
+                # ActivityManager captures isCrash and the hidden set.
+                captured_loads = [("iload", "15"), ("aload", "1")] if apply_class_renames else [("iload", "16"), ("aload", "2")]
             elif 'HiderModule$17."<init>":' in operand or 'HiderModule$18."<init>":' in operand:
                 # AppOps hooks capture only the hidden set after extraction.
                 captured_loads = [("aload", "1")] if apply_class_renames else [("aload", "2")]
@@ -425,6 +432,8 @@ class_renames = {
         "com.personal.applisthider.HiderModule$15",
     "com.personal.applisthider.NetworkPolicyHook$4":
         "com.personal.applisthider.HiderModule$16",
+    "com.personal.applisthider.ActivityManagerHook$1":
+        "com.personal.applisthider.HiderModule$4",
 }
 # Remaining anonymous classes retain their baseline identities after extraction.
 # $6/$7 are the FileObserver and no-capture callback ($21/$22); the final
@@ -470,7 +479,7 @@ for class_name in sorted(baseline):
     if normalized_class_header(before["header"], class_name=class_name) != normalized_class_header(
             after["header"], apply_class_renames=True, class_name=class_name):
         fail("class declaration (modifiers/extends/implements) changed in " + class_name)
-    if class_name in {outer + "$6", outer + "$7", outer + "$8", outer + "$9", outer + "$10", outer + "$11", outer + "$12", outer + "$17", outer + "$18", outer + "$19", outer + "$13", outer + "$14", outer + "$15", outer + "$16", outer + "$23", outer + "$24"}:
+    if class_name in {outer + "$4", outer + "$6", outer + "$7", outer + "$8", outer + "$9", outer + "$10", outer + "$11", outer + "$12", outer + "$17", outer + "$18", outer + "$19", outer + "$13", outer + "$14", outer + "$15", outer + "$16", outer + "$23", outer + "$24"}:
         before_fields = [field for field in before["fields"] if "this$0" not in field]
         if before_fields != after["fields"]:
             fail("captured-field change in moved anonymous hook " + class_name)
@@ -482,21 +491,21 @@ for class_name in sorted(baseline):
         ]
         if len(before_constructors) != 1 or len(after_constructors) != 1:
             fail("moved anonymous hook constructor inventory changed: " + class_name)
-        if class_name in {outer + "$17", outer + "$18", outer + "$19", outer + "$13", outer + "$14", outer + "$15", outer + "$16"}:
+        if class_name in {outer + "$4", outer + "$17", outer + "$18", outer + "$19", outer + "$13", outer + "$14", outer + "$15", outer + "$16"}:
             expected_before = before_constructors[0]
             expected_after = after_constructors[0]
             before_parameters = re.search(r"\((.*)\);$", expected_before)
             after_parameters = re.search(r"\((.*)\);$", expected_after)
             if before_parameters is None or after_parameters is None:
-                fail("AppOps constructor signature could not be parsed")
+                fail("moved hook constructor signature could not be parsed")
             before_types = ([item.strip() for item in before_parameters.group(1).split(",")]
                             if before_parameters.group(1).strip() else [])
             after_types = ([item.strip() for item in after_parameters.group(1).split(",")]
                            if after_parameters.group(1).strip() else [])
             if not before_types or before_types[0] != "com.personal.applisthider.HiderModule":
-                fail("AppOps baseline constructor is missing captured outer parameter")
+                fail("moved hook baseline constructor is missing captured outer parameter")
             if before_types[1:] != after_types:
-                fail("AppOps captured constructor parameter types/order changed")
+                fail("moved hook captured constructor parameter types/order changed")
         if class_name == outer + "$24":
             expected_before = before_constructors[0]
             expected_after = after_constructors[0]
