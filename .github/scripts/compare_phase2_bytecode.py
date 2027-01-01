@@ -310,11 +310,19 @@ def normalized_instructions(method_body, local_slot_delta=0, normalize_extracted
                 # removes that capture, so the candidate static call has no
                 # receiver expression to remove.
                 if not apply_class_renames:
-                    receiver_index = len(normalized) - argument_count - 2
-                    if (receiver_index < 0
-                            or normalized[receiver_index][:2] != ("aload", "0")
-                            or normalized[receiver_index + 1][0] != "getfield"
-                            or "this$0:" not in normalized[receiver_index + 1][1]):
+                    # The captured outer receiver is loaded before the
+                    # callback arguments are assembled; those arguments may
+                    # themselves span multiple bytecode instructions. Find
+                    # the exact synthetic this$0 load instead of estimating
+                    # its position from the descriptor's parameter count.
+                    receiver_index = next(
+                        (index for index in range(len(normalized) - 1)
+                         if normalized[index][:2] == ("aload", "0")
+                         and normalized[index + 1][0] == "getfield"
+                         and "this$0:" in normalized[index + 1][1]),
+                        None,
+                    )
+                    if receiver_index is None:
                         fail("expected captured HiderModule receiver in baseline filterRecentTasksResult")
                     del normalized[receiver_index:receiver_index + 2]
                     del normalized_source_indices[receiver_index:receiver_index + 2]
