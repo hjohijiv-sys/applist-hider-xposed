@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Semantic bytecode comparison for AppList Hider refactor phases 2 and 3."""
+"""Semantic bytecode comparison for AppList Hider refactor phases 2, 3, and 4."""
 import re
 import sys
 from pathlib import Path
