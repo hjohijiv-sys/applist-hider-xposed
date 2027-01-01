@@ -34,12 +34,12 @@ final class ActivityTaskManagerHook {
                 if (!"getRecentTasks".equals(method.getName())) continue;
 
                 if (!PARCELED_LIST_SLICE.equals(method.getReturnType().getName())) {
-                    XposedBridge.log(TAG + " ActivityTaskManagerService.getRecentTasks skipped"
+                    XposedBridge.log(HiderModule.TAG + " ActivityTaskManagerService.getRecentTasks skipped"
                             + " (not a list overload): " + method);
                     continue;
                 }
 
-                XposedBridge.log(TAG + " ActivityTaskManagerService.getRecentTasks found: "
+                XposedBridge.log(HiderModule.TAG + " ActivityTaskManagerService.getRecentTasks found: "
                         + method);
 
                 XposedBridge.hookMethod(method, new XC_MethodHook() {
@@ -49,7 +49,7 @@ final class ActivityTaskManagerHook {
                             Object filtered = filterRecentTasksResult(param.getResult(), hidden);
                             if (filtered != null) param.setResult(filtered);
                         } catch (Throwable t) {
-                            XposedBridge.log(TAG + " getRecentTasks filtering error: " + t);
+                            XposedBridge.log(HiderModule.TAG + " getRecentTasks filtering error: " + t);
                         }
                     }
                 });
@@ -57,14 +57,14 @@ final class ActivityTaskManagerHook {
             }
             HookStatusStore.record("ActivityTaskManagerService", count > 0,
                     "getRecentTasks hooks=" + count);
-            XposedBridge.log(TAG + " ActivityTaskManagerService hooks: getRecentTasks=" + count);
+            XposedBridge.log(HiderModule.TAG + " ActivityTaskManagerService hooks: getRecentTasks=" + count);
             if (count == 0) {
-                XposedBridge.log(TAG + " WARNING: getRecentTasks (ParceledListSlice) not found");
+                XposedBridge.log(HiderModule.TAG + " WARNING: getRecentTasks (ParceledListSlice) not found");
             }
         } catch (Throwable t) {
             HookStatusStore.record("ActivityTaskManagerService", false,
                     "installation error: " + t.getClass().getSimpleName());
-            XposedBridge.log(TAG + " failed to hook ActivityTaskManagerService: " + t);
+            XposedBridge.log(HiderModule.TAG + " failed to hook ActivityTaskManagerService: " + t);
         }
     }
 
@@ -131,7 +131,7 @@ final class ActivityTaskManagerHook {
         if (hiddenSeen == 0) return null;
 
         int callingPid = Binder.getCallingPid();
-        XposedBridge.log(TAG + " getRecentTasks: caller uid=" + callingUid
+        XposedBridge.log(HiderModule.TAG + " getRecentTasks: caller uid=" + callingUid
                 + " pid=" + callingPid + " proc=" + processName(callingPid)
                 + " hiddenTasks=" + hiddenSeen + " (" + lastPkg + ")"
                 + " exempt=" + exempt + " total=" + original.size());
