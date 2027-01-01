@@ -286,7 +286,7 @@ def normalized_instructions(method_body, local_slot_delta=0, normalize_extracted
                                   ("aload", "12"), ("aload", "2")]
             elif 'HiderModule$4."<init>":' in operand:
                 # ActivityManager captures isCrash and the hidden set.
-                captured_loads = [("iload", "15"), ("aload", "1")] if apply_class_renames else [("iload", "16"), ("aload", "2")]
+                captured_loads = [("iload", "16"), ("aload", "2")]
             elif 'HiderModule$17."<init>":' in operand or 'HiderModule$18."<init>":' in operand:
                 # AppOps hooks capture only the hidden set after extraction.
                 captured_loads = [("aload", "1")] if apply_class_renames else [("aload", "2")]
