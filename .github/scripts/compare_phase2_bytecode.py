@@ -118,6 +118,7 @@ ACCESS_RELAXED_FIELDS = {
     "PREVIOUS_KILL_DEPTH_EXTRA", "SHARED_UID_KILL_REGISTRATION_TEST_EXTRA", "inSharedUidKill",
     "LOG_ONLY", "appOpsProtectionInitialized", "networkPolicyServiceForReconciliation",
     "networkPolicyReconciliationRunning", "networkPolicyFailClosedSelfTestRunning",
+    "PARCELED_LIST_SLICE",
 }
 
 
