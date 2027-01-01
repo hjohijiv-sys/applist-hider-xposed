@@ -12,6 +12,7 @@ import de.robv.android.xposed.callbacks.XC_LoadPackage;
 
 final class ActivityManagerHook {
     // Enforcement helpers and crash-target resolution remain shared in HiderModule.
+// The bytecode review normalizes the extracted hook call at its original call site.
     private ActivityManagerHook() {}
 
     static void hookActivityManagerService(XC_LoadPackage.LoadPackageParam lpparam,
