@@ -4,7 +4,7 @@ import re
 import sys
 from pathlib import Path
 
-INSTANCE_HOOKS = {"hookAppHibernationService", "hookUsageStatsService", "hookRevokePermission", "hookEnableSuspendHidden", "hookUninstall", "hookClearUserData", "hookKillExtras", "hookSharedUidKillProcessFiltering", "hookAppOps", "hookNetworkPolicyManagerService", "hookActivityManagerService", "hookActivityTaskManagerService", "filterRecentTasksResult"}
+INSTANCE_HOOKS = {"hookAppHibernationService", "hookUsageStatsService", "hookRevokePermission", "hookEnableSuspendHidden", "hookUninstall", "hookClearUserData", "hookKillExtras", "hookSharedUidKillProcessFiltering", "hookAppOps", "hookNetworkPolicyManagerService", "hookActivityManagerService", "hookActivityTaskManagerService", "filterRecentTasksResult", "hookListMethods", "hookLookupMethods", "hookResolveInfoMethods", "hookPackagesForUidMethods"}
 
 MOVED = {
     "firstStringArg": "ArgExtractors",
@@ -26,6 +26,14 @@ MOVED = {
     "isSelfCallerForPackage": "CallerExemptions",
     "isExclusiveSharedUidProcess": "CallerExemptions",
     "getActivityManagerService": "CallerExemptions",
+    "hookListMethods": "ListLookupHooks",
+    "filterListResult": "ListLookupHooks",
+    "filteredCopy": "ListLookupHooks",
+    "getInfoPackageName": "ListLookupHooks",
+    "hookLookupMethods": "ListLookupHooks",
+    "hookResolveInfoMethods": "ListLookupHooks",
+    "hookPackagesForUidMethods": "ListLookupHooks",
+    "filterPackageNamesForUid": "ListLookupHooks",
     "hookAppHibernationService": "AppHibernationHook",
     "hookUsageStatsService": "UsageStatsHook",
     "hookRevokePermission": "RevokePermissionHook",
@@ -59,6 +67,7 @@ EXPECTED_ADDED = {
     "com.personal.applisthider.NetworkPolicyHook",
     "com.personal.applisthider.ActivityManagerHook",
     "com.personal.applisthider.ActivityTaskManagerHook",
+    "com.personal.applisthider.ListLookupHooks",
 }
 
 
@@ -262,7 +271,7 @@ def normalized_instructions(method_body, local_slot_delta=0, normalize_extracted
             operand = re.sub(r"\s+//", " //", operand)
         for helper in set(MOVED) | ACCESS_RELAXED:
             operand = re.sub(
-                r"(?:com/personal/applisthider/(?:HiderModule|AppHibernationHook|UsageStatsHook|RevokePermissionHook|EnableSuspendHiddenHook|UninstallHook|ClearUserDataHook|KillExtrasHook|AppOpsHook|NetworkPolicyHook|ActivityManagerHook|ActivityTaskManagerHook|ArgExtractors|ProcessNames|UidResolution|CallerExemptions)\.)?"
+                r"(?:com/personal/applisthider/(?:HiderModule|AppHibernationHook|UsageStatsHook|RevokePermissionHook|EnableSuspendHiddenHook|UninstallHook|ClearUserDataHook|KillExtrasHook|AppOpsHook|NetworkPolicyHook|ActivityManagerHook|ActivityTaskManagerHook|ListLookupHooks|ArgExtractors|ProcessNames|UidResolution|CallerExemptions)\.)?"
                 + re.escape(helper) + r"(?=:)",
                 "EXTRACTED." + helper,
                 operand,
@@ -376,6 +385,14 @@ def normalized_instructions(method_body, local_slot_delta=0, normalize_extracted
                 # Candidate local slots are shifted by +1 below to match baseline.
                 captured_loads = [("iload", "15"), ("aload", "2"), ("aload", "13"),
                                   ("iload", "16"), ("iload", "17")]
+            elif 'HiderModule$25."<init>":' in operand:
+                captured_loads = ([("aload", "1"), ("aload", "7")] if apply_class_renames
+                                  else [("aload", "2"), ("aload", "8")])
+            elif 'HiderModule$26."<init>":' in operand:
+                captured_loads = ([("aload", "1"), ("aload", "7")] if apply_class_renames
+                                  else [("aload", "2"), ("aload", "8")])
+            elif 'HiderModule$27."<init>":' in operand or 'HiderModule$28."<init>":' in operand:
+                captured_loads = ([("aload", "1")] if apply_class_renames else [("aload", "2")])
             else:
                 captured_method = "Ljava/lang/reflect/Method;" in operand
                 captured_loads = [("aload", "2"), ("aload", "17")] if captured_method else [("aload", "2")]
@@ -508,6 +525,14 @@ class_renames = {
         "com.personal.applisthider.HiderModule$4",
     "com.personal.applisthider.ActivityTaskManagerHook$1":
         "com.personal.applisthider.HiderModule$5",
+    "com.personal.applisthider.ListLookupHooks$1":
+        "com.personal.applisthider.HiderModule$25",
+    "com.personal.applisthider.ListLookupHooks$2":
+        "com.personal.applisthider.HiderModule$26",
+    "com.personal.applisthider.ListLookupHooks$3":
+        "com.personal.applisthider.HiderModule$27",
+    "com.personal.applisthider.ListLookupHooks$4":
+        "com.personal.applisthider.HiderModule$28",
 }
 # Remaining anonymous classes retain their baseline identities after extraction.
 # ActivityManagerHook and ActivityTaskManagerHook remove baseline $4/$5.
@@ -558,7 +583,7 @@ for class_name in sorted(baseline):
     if normalized_class_header(before["header"], class_name=class_name) != normalized_class_header(
             after["header"], apply_class_renames=True, class_name=class_name):
         fail("class declaration (modifiers/extends/implements) changed in " + class_name)
-    if class_name in {outer + "$4", outer + "$5", outer + "$6", outer + "$7", outer + "$8", outer + "$9", outer + "$10", outer + "$11", outer + "$12", outer + "$17", outer + "$18", outer + "$19", outer + "$13", outer + "$14", outer + "$15", outer + "$16", outer + "$23", outer + "$24"}:
+    if class_name in {outer + "$4", outer + "$5", outer + "$6", outer + "$7", outer + "$8", outer + "$9", outer + "$10", outer + "$11", outer + "$12", outer + "$17", outer + "$18", outer + "$19", outer + "$13", outer + "$14", outer + "$15", outer + "$16", outer + "$23", outer + "$24", outer + "$25", outer + "$26", outer + "$27", outer + "$28"}:
         before_fields = [field for field in before["fields"] if "this$0" not in field]
         if before_fields != after["fields"]:
             fail("captured-field change in moved anonymous hook " + class_name)
@@ -570,7 +595,7 @@ for class_name in sorted(baseline):
         ]
         if len(before_constructors) != 1 or len(after_constructors) != 1:
             fail("moved anonymous hook constructor inventory changed: " + class_name)
-        if class_name in {outer + "$4", outer + "$17", outer + "$18", outer + "$19", outer + "$13", outer + "$14", outer + "$15", outer + "$16"}:
+        if class_name in {outer + "$4", outer + "$17", outer + "$18", outer + "$19", outer + "$13", outer + "$14", outer + "$15", outer + "$16", outer + "$25", outer + "$26", outer + "$27", outer + "$28"}:
             expected_before = before_constructors[0]
             expected_after = after_constructors[0]
             before_parameters = re.search(r"\((.*)\);$", expected_before)
