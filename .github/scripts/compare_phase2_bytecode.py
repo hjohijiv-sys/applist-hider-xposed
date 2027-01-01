@@ -334,7 +334,7 @@ def normalized_instructions(method_body, local_slot_delta=0, normalize_extracted
                 normalized_source_indices.pop(receiver_index)
             opcode = "invokestatic"
         if (normalize_extracted_hook_constructor and opcode == "invokespecial"
-                and re.search(r'HiderModule\$(?:4|6|7|8|9|10|11|12|13|14|15|16|17|18|19|23|24)\."<init>":', operand)
+                and re.search(r'HiderModule\$(?:4|5|6|7|8|9|10|11|12|13|14|15|16|17|18|19|23|24)\."<init>":', operand)
                 and ("(Lcom/personal/applisthider/HiderModule;Ljava/util/Set;" in operand
                      or "(Lcom/personal/applisthider/HiderModule;ZLjava/util/Set;Ljava/lang/String;ZZ)V" in operand
                      or "(Lcom/personal/applisthider/HiderModule;ZLjava/lang/String;ZLjava/lang/reflect/Method;Ljava/util/Set;)V" in operand
