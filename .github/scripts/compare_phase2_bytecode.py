@@ -535,7 +535,7 @@ for class_name in sorted(baseline):
     if normalized_class_header(before["header"], class_name=class_name) != normalized_class_header(
             after["header"], apply_class_renames=True, class_name=class_name):
         fail("class declaration (modifiers/extends/implements) changed in " + class_name)
-    if class_name in {outer + "$4", outer + "$6", outer + "$7", outer + "$8", outer + "$9", outer + "$10", outer + "$11", outer + "$12", outer + "$17", outer + "$18", outer + "$19", outer + "$13", outer + "$14", outer + "$15", outer + "$16", outer + "$23", outer + "$24"}:
+    if class_name in {outer + "$4", outer + "$5", outer + "$6", outer + "$7", outer + "$8", outer + "$9", outer + "$10", outer + "$11", outer + "$12", outer + "$17", outer + "$18", outer + "$19", outer + "$13", outer + "$14", outer + "$15", outer + "$16", outer + "$23", outer + "$24"}:
         before_fields = [field for field in before["fields"] if "this$0" not in field]
         if before_fields != after["fields"]:
             fail("captured-field change in moved anonymous hook " + class_name)
