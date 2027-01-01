@@ -304,11 +304,24 @@ def normalized_instructions(method_body, local_slot_delta=0, normalize_extracted
                 else:
                     fail("invalid parameter type in extracted hook descriptor")
                 argument_count += 1
-            receiver_index = len(normalized) - argument_count - 1
-            if receiver_index < 0 or normalized[receiver_index][:2] != ("aload", "0"):
-                fail("expected instance receiver before extracted hook call")
-            normalized.pop(receiver_index)
-            normalized_source_indices.pop(receiver_index)
+            if "EXTRACTED.filterRecentTasksResult:" in operand:
+                # The anonymous callback invokes the former instance method on
+                # its captured HiderModule (aload_0; getfield this$0), so the
+                # receiver is a two-instruction expression rather than aload_0.
+                receiver_index = len(normalized) - argument_count - 2
+                if (receiver_index < 0
+                        or normalized[receiver_index][:2] != ("aload", "0")
+                        or normalized[receiver_index + 1][0] != "getfield"
+                        or "this$0:" not in normalized[receiver_index + 1][1]):
+                    fail("expected captured HiderModule receiver before filterRecentTasksResult")
+                del normalized[receiver_index:receiver_index + 2]
+                del normalized_source_indices[receiver_index:receiver_index + 2]
+            else:
+                receiver_index = len(normalized) - argument_count - 1
+                if receiver_index < 0 or normalized[receiver_index][:2] != ("aload", "0"):
+                    fail("expected instance receiver before extracted hook call")
+                normalized.pop(receiver_index)
+                normalized_source_indices.pop(receiver_index)
             opcode = "invokestatic"
         if (normalize_extracted_hook_constructor and opcode == "invokespecial"
                 and re.search(r'HiderModule\$(?:4|6|7|8|9|10|11|12|13|14|15|16|17|18|19|23|24)\."<init>":', operand)
