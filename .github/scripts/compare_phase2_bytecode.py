@@ -312,11 +312,11 @@ def normalized_instructions(method_body, local_slot_delta=0, normalize_extracted
                 # filteredCopy path.
                 receiver_index = next(
                     (index for index in range(len(normalized) - 1, -1, -1)
-                     if normalized[index][:2] == ("aload", "1")),
+                     if normalized[index][:2] == ("aload", "0")),
                     None,
                 )
                 if receiver_index is None:
-                    fail("expected shifted HiderModule receiver before extracted static helper")
+                    fail("expected HiderModule receiver before extracted static helper")
                 normalized.pop(receiver_index)
                 normalized_source_indices.pop(receiver_index)
             opcode = "invokestatic"
