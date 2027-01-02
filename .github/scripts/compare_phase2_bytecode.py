@@ -4,7 +4,7 @@ import re
 import sys
 from pathlib import Path
 
-INSTANCE_HOOKS = {"hookAppsFilter", "hookAppHibernationService", "hookUsageStatsService", "hookRevokePermission", "hookEnableSuspendHidden", "hookUninstall", "hookClearUserData", "hookKillExtras", "hookSharedUidKillProcessFiltering", "hookAppOps", "hookNetworkPolicyManagerService", "hookActivityManagerService", "hookActivityTaskManagerService", "filterRecentTasksResult", "filterListResult", "hookListMethods", "hookLookupMethods", "hookResolveInfoMethods", "hookPackagesForUidMethods"}
+INSTANCE_HOOKS = {"hookComputerEngine", "hookAppsFilter", "hookAppHibernationService", "hookUsageStatsService", "hookRevokePermission", "hookEnableSuspendHidden", "hookUninstall", "hookClearUserData", "hookKillExtras", "hookSharedUidKillProcessFiltering", "hookAppOps", "hookNetworkPolicyManagerService", "hookActivityManagerService", "hookActivityTaskManagerService", "filterRecentTasksResult", "filterListResult", "hookListMethods", "hookLookupMethods", "hookResolveInfoMethods", "hookPackagesForUidMethods"}
 INSTANCE_TO_STATIC_HELPERS = {"extractPackageName", "hookListMethods", "filterListResult", "filteredCopy", "getInfoPackageName", "hookLookupMethods", "hookResolveInfoMethods", "hookPackagesForUidMethods", "filterPackageNamesForUid"}
 
 MOVED = {
@@ -27,6 +27,7 @@ MOVED = {
     "isSelfCallerForPackage": "CallerExemptions",
     "isExclusiveSharedUidProcess": "CallerExemptions",
     "getActivityManagerService": "CallerExemptions",
+    "hookComputerEngine": "ComputerEngineHook",
     "hookAppsFilter": "AppsFilterHook",
     "extractPackageName": "AppsFilterHook",
     "hookListMethods": "ListLookupHooks",
@@ -72,6 +73,7 @@ EXPECTED_ADDED = {
     "com.personal.applisthider.ActivityTaskManagerHook",
     "com.personal.applisthider.ListLookupHooks",
     "com.personal.applisthider.AppsFilterHook",
+    "com.personal.applisthider.ComputerEngineHook",
 }
 
 
@@ -276,7 +278,7 @@ def normalized_instructions(method_body, local_slot_delta=0, normalize_extracted
             operand = re.sub(r"\s+//", " //", operand)
         for helper in set(MOVED) | ACCESS_RELAXED:
             operand = re.sub(
-                r"(?:com/personal/applisthider/(?:HiderModule|AppsFilterHook|AppHibernationHook|UsageStatsHook|RevokePermissionHook|EnableSuspendHiddenHook|UninstallHook|ClearUserDataHook|KillExtrasHook|AppOpsHook|NetworkPolicyHook|ActivityManagerHook|ActivityTaskManagerHook|ListLookupHooks|ArgExtractors|ProcessNames|UidResolution|CallerExemptions)\.)?"
+                r"(?:com/personal/applisthider/(?:HiderModule|ComputerEngineHook|AppsFilterHook|AppHibernationHook|UsageStatsHook|RevokePermissionHook|EnableSuspendHiddenHook|UninstallHook|ClearUserDataHook|KillExtrasHook|AppOpsHook|NetworkPolicyHook|ActivityManagerHook|ActivityTaskManagerHook|ListLookupHooks|ArgExtractors|ProcessNames|UidResolution|CallerExemptions)\.)?"
                 + re.escape(helper) + r"(?=:)",
                 "EXTRACTED." + helper,
                 operand,
